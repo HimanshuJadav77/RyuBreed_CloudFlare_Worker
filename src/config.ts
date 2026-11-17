@@ -2,6 +2,7 @@ export interface Env {
   FIREBASE_PROJECT_ID: string;
   FIREBASE_CLIENT_EMAIL: string;
   FIREBASE_PRIVATE_KEY: string;
+  FIREBASE_WEB_API_KEY?: string;
 
   RAZORPAY_KEY_ID?: string;
   RAZORPAY_KEY_SECRET?: string;

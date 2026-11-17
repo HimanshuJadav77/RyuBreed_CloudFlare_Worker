@@ -105,7 +105,7 @@ export async function handleCreateOrder(
   const paymentService = new PaymentService(env, firestore);
   const orderResult = await paymentService.createOrder(instituteId, planId, user.uid, isAnnual);
 
-  return jsonResponse({ success: orderResult.success, ...orderResult, data: orderResult }, 200, origin);
+  return jsonResponse({ ...orderResult, data: orderResult }, 200, origin);
 }
 
 export async function handleVerifyPayment(
