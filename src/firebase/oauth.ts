@@ -1,8 +1,14 @@
 import { Env } from '../config';
 import { AppError } from '../utils/errors';
 
-let cachedAccessToken: { token: string; expiresAt: number } | null = null;
-let cachedPrivateKey: CryptoKey | null = null;
+const accessTokenCache = new Map<string, { token: string; expiresAt: number }>();
+const privateKeyCache = new Map<string, CryptoKey>();
+
+export const DEFAULT_GOOGLE_SCOPES = [
+  'https://www.googleapis.com/auth/datastore',
+  'https://www.googleapis.com/auth/firebase.messaging',
+  'https://www.googleapis.com/auth/identitytoolkit',
+];
 
 function base64UrlEncode(bytes: Uint8Array): string {
   let binary = '';
@@ -32,11 +38,12 @@ function pemToBinary(pem: string): Uint8Array {
 }
 
 async function getPrivateKey(pem: string): Promise<CryptoKey> {
-  if (cachedPrivateKey) return cachedPrivateKey;
+  const existing = privateKeyCache.get(pem);
+  if (existing) return existing;
 
   try {
     const der = pemToBinary(pem);
-    cachedPrivateKey = await crypto.subtle.importKey(
+    const key = await crypto.subtle.importKey(
       'pkcs8',
       der,
       {
@@ -46,7 +53,8 @@ async function getPrivateKey(pem: string): Promise<CryptoKey> {
       false,
       ['sign']
     );
-    return cachedPrivateKey;
+    privateKeyCache.set(pem, key);
+    return key;
   } catch (err) {
     throw new AppError(
       `Failed to parse service-account private key: ${err instanceof Error ? err.message : String(err)}`,
@@ -58,14 +66,14 @@ async function getPrivateKey(pem: string): Promise<CryptoKey> {
 
 export async function getGoogleOAuthToken(
   env: Env,
-  scopes = [
-    'https://www.googleapis.com/auth/datastore',
-    'https://www.googleapis.com/auth/firebase.messaging',
-  ]
+  scopes: string[] = DEFAULT_GOOGLE_SCOPES
 ): Promise<string> {
   const now = Date.now();
-  if (cachedAccessToken && cachedAccessToken.expiresAt > now + 60000) {
-    return cachedAccessToken.token;
+  const normalizedScopes = [...new Set(scopes)].sort();
+  const cacheKey = `${env.FIREBASE_CLIENT_EMAIL || ''}:${normalizedScopes.join(' ')}`;
+  const cached = accessTokenCache.get(cacheKey);
+  if (cached && cached.expiresAt > now + 60000) {
+    return cached.token;
   }
 
   if (!env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY) {
@@ -80,7 +88,7 @@ export async function getGoogleOAuthToken(
   const header = { alg: 'RS256', typ: 'JWT' };
   const payload = {
     iss: env.FIREBASE_CLIENT_EMAIL,
-    scope: scopes.join(' '),
+    scope: normalizedScopes.join(' '),
     aud: 'https://oauth2.googleapis.com/token',
     exp: nowSec + 3600,
     iat: nowSec,
@@ -114,11 +122,11 @@ export async function getGoogleOAuthToken(
   }
 
   const tokenData = (await tokenRes.json()) as { access_token: string; expires_in: number };
-  cachedAccessToken = {
+  accessTokenCache.set(cacheKey, {
     token: tokenData.access_token,
     expiresAt: now + (tokenData.expires_in - 120) * 1000,
-  };
+  });
 
-  return cachedAccessToken.token;
+  return tokenData.access_token;
 }
 

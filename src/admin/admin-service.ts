@@ -1,6 +1,7 @@
 import { FirestoreClient } from '../firebase/firestore';
 import { NotFoundError, AppError } from '../utils/errors';
-import { addDays, nowIso } from '../utils/dates';
+import { addDays, nowIso, nowUtc } from '../utils/dates';
+import { matchPlanById, resolveDynamicPlans } from '../subscription/plans';
 
 export class AdminService {
   private firestore: FirestoreClient;
@@ -38,6 +39,133 @@ export class AdminService {
     return sub;
   }
 
+  async activateSubscription(
+    instituteId: string,
+    planTier: string,
+    durationMonths: number,
+    reason: string,
+    adminUid: string
+  ) {
+    if (durationMonths < 1 || durationMonths > 60) {
+      throw new AppError('Duration must be between 1 and 60 months', 400, 'INVALID_INPUT');
+    }
+
+    const institute = await this.firestore.getDocument<{
+      name?: string;
+      subscriptionStatus?: string;
+    }>(`institutes/${instituteId}`);
+
+    if (!institute) {
+      throw new NotFoundError(`Institute ${instituteId} not found`);
+    }
+
+    const plans = await resolveDynamicPlans(this.firestore);
+    const matchedPlan = matchPlanById(plans, planTier);
+    const startAt = nowUtc();
+    const durationDays =
+      durationMonths % 12 === 0
+        ? (durationMonths / 12) * 365
+        : Math.round(durationMonths * (matchedPlan.durationDays || 30));
+    const endAt = addDays(startAt, durationDays);
+    const subscriptionId = `sub_${instituteId}_${Date.now()}`;
+    const licenseKey = `LIC-ADMIN-${matchedPlan.id.toUpperCase()}-${Date.now().toString().slice(-6)}`;
+
+    await this.firestore.commitBatchWrites([
+      {
+        update: {
+          name: `subscriptions/${subscriptionId}`,
+          fields: {
+            subscriptionId,
+            instituteId,
+            planId: matchedPlan.id,
+            planName: matchedPlan.name,
+            amount: 0,
+            planPriceINR: matchedPlan.priceINR,
+            currency: 'INR',
+            status: 'active',
+            startAt: startAt.toISOString(),
+            endAt: endAt.toISOString(),
+            source: 'admin_manual',
+            licenseKey,
+            createdBy: adminUid,
+            reason: reason || `Admin plan activation (${durationMonths} months)`,
+            createdAt: nowIso(),
+            updatedAt: nowIso(),
+          },
+        },
+      },
+      {
+        update: {
+          name: `institutes/${instituteId}`,
+          fields: {
+            subscriptionStatus: 'active',
+            activeSubscriptionId: subscriptionId,
+            planTier: matchedPlan.id,
+            licenseKey,
+            updatedAt: nowIso(),
+          },
+          updateMask: [
+            'subscriptionStatus',
+            'activeSubscriptionId',
+            'planTier',
+            'licenseKey',
+            'updatedAt',
+          ],
+        },
+      },
+      {
+        update: {
+          name: `institutes/${instituteId}/license/current`,
+          fields: {
+            licenseKey,
+            planId: matchedPlan.id,
+            status: 'active',
+            isTrial: false,
+            activatedAt: startAt.toISOString(),
+            validUntil: endAt.toISOString(),
+            updatedAt: nowIso(),
+          },
+          updateMask: [
+            'licenseKey',
+            'planId',
+            'status',
+            'isTrial',
+            'activatedAt',
+            'validUntil',
+            'updatedAt',
+          ],
+        },
+      },
+      {
+        update: {
+          name: `subscription_audit_logs/log_${Date.now()}`,
+          fields: {
+            action: 'ADMIN_PLAN_ACTIVATED',
+            instituteId,
+            performedBy: adminUid,
+            oldValue: institute.subscriptionStatus || 'none',
+            newValue: `${matchedPlan.id}_${durationMonths}m`,
+            reason: reason || `Admin activated ${matchedPlan.name} for ${durationMonths} months`,
+            timestamp: nowIso(),
+          },
+        },
+      },
+    ]);
+
+    return {
+      success: true,
+      subscriptionId,
+      instituteId,
+      planId: matchedPlan.id,
+      planName: matchedPlan.name,
+      licenseKey,
+      status: 'active',
+      startAt: startAt.toISOString(),
+      endAt: endAt.toISOString(),
+      validUntil: endAt.toISOString(),
+    };
+  }
+
   async extendSubscription(subscriptionId: string, days: number, reason: string, adminUid: string) {
     if (days <= 0 || days > 365) {
       throw new AppError('Extension days must be between 1 and 365', 400);
@@ -49,58 +177,121 @@ export class AdminService {
       status?: string;
     }>(`subscriptions/${subscriptionId}`);
 
-    if (!sub || !sub.instituteId) {
+    if (sub && sub.instituteId) {
+      const now = new Date();
+      const currentEnd = sub.endAt ? new Date(sub.endAt) : now;
+      const baseDate = currentEnd.getTime() > now.getTime() ? currentEnd : now;
+      const newEnd = addDays(baseDate, days);
+
+      await this.firestore.commitBatchWrites([
+        {
+          update: {
+            name: `subscriptions/${subscriptionId}`,
+            fields: {
+              endAt: newEnd.toISOString(),
+              status: 'active',
+              updatedAt: nowIso(),
+            },
+            updateMask: ['endAt', 'status', 'updatedAt'],
+          },
+        },
+        {
+          update: {
+            name: `institutes/${sub.instituteId}`,
+            fields: {
+              subscriptionStatus: 'active',
+              updatedAt: nowIso(),
+            },
+            updateMask: ['subscriptionStatus', 'updatedAt'],
+          },
+        },
+        {
+          update: {
+            name: `institutes/${sub.instituteId}/license/current`,
+            fields: {
+              status: 'active',
+              validUntil: newEnd.toISOString(),
+              updatedAt: nowIso(),
+            },
+            updateMask: ['status', 'validUntil', 'updatedAt'],
+          },
+        },
+        {
+          update: {
+            name: `subscription_audit_logs/log_${Date.now()}`,
+            fields: {
+              action: 'ADMIN_SUBSCRIPTION_EXTENDED',
+              instituteId: sub.instituteId,
+              performedBy: adminUid,
+              oldValue: sub.endAt || 'none',
+              newValue: newEnd.toISOString(),
+              reason: reason || `Extended by ${days} days`,
+              timestamp: nowIso(),
+            },
+          },
+        },
+      ]);
+
+      return {
+        success: true,
+        subscriptionId,
+        instituteId: sub.instituteId,
+        newEndAt: newEnd.toISOString(),
+      };
+    }
+
+    // Also support extending trial licenses passed as `trial_<instituteId>` or `<instituteId>`
+    const trialInstId = subscriptionId.startsWith('trial_')
+      ? subscriptionId.slice('trial_'.length)
+      : subscriptionId;
+    const institute = await this.firestore.getDocument<{
+      trialEndsAt?: string;
+      subscriptionStatus?: string;
+    }>(`institutes/${trialInstId}`);
+
+    if (!institute) {
       throw new NotFoundError(`Subscription ${subscriptionId} not found`);
     }
 
     const now = new Date();
-    const currentEnd = sub.endAt ? new Date(sub.endAt) : now;
+    const currentEnd = institute.trialEndsAt ? new Date(institute.trialEndsAt) : now;
     const baseDate = currentEnd.getTime() > now.getTime() ? currentEnd : now;
     const newEnd = addDays(baseDate, days);
 
     await this.firestore.commitBatchWrites([
       {
         update: {
-          name: `subscriptions/${subscriptionId}`,
+          name: `institutes/${trialInstId}`,
           fields: {
-            endAt: newEnd.toISOString(),
-            status: 'active',
+            trialEndsAt: newEnd.toISOString(),
+            subscriptionStatus: 'trial',
             updatedAt: nowIso(),
           },
-          updateMask: ['endAt', 'status', 'updatedAt'],
+          updateMask: ['trialEndsAt', 'subscriptionStatus', 'updatedAt'],
         },
       },
       {
         update: {
-          name: `institutes/${sub.instituteId}`,
-          fields: {
-            subscriptionStatus: 'active',
-            updatedAt: nowIso(),
-          },
-          updateMask: ['subscriptionStatus', 'updatedAt'],
-        },
-      },
-      {
-        update: {
-          name: `institutes/${sub.instituteId}/license/current`,
+          name: `institutes/${trialInstId}/license/current`,
           fields: {
             status: 'active',
+            isTrial: true,
             validUntil: newEnd.toISOString(),
             updatedAt: nowIso(),
           },
-          updateMask: ['status', 'validUntil', 'updatedAt'],
+          updateMask: ['status', 'isTrial', 'validUntil', 'updatedAt'],
         },
       },
       {
         update: {
           name: `subscription_audit_logs/log_${Date.now()}`,
           fields: {
-            action: 'ADMIN_SUBSCRIPTION_EXTENDED',
-            instituteId: sub.instituteId,
+            action: 'ADMIN_TRIAL_EXTENDED',
+            instituteId: trialInstId,
             performedBy: adminUid,
-            oldValue: sub.endAt || 'none',
+            oldValue: institute.trialEndsAt || 'none',
             newValue: newEnd.toISOString(),
-            reason: reason || `Extended by ${days} days`,
+            reason: reason || `Extended trial by ${days} days`,
             timestamp: nowIso(),
           },
         },
@@ -110,7 +301,7 @@ export class AdminService {
     return {
       success: true,
       subscriptionId,
-      instituteId: sub.instituteId,
+      instituteId: trialInstId,
       newEndAt: newEnd.toISOString(),
     };
   }

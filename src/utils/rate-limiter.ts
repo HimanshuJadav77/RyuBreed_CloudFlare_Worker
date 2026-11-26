@@ -125,12 +125,26 @@ export const rateLimitKeys = {
     return ip;
   },
   byUserId: (request: Request) => {
-    // For authenticated routes, extract from JWT or custom header
     const auth = request.headers.get('Authorization');
     if (auth?.startsWith('Bearer ')) {
-      // In production, decode JWT to get sub/uid
-      // For now, use hash of token
-      return 'user:' + auth.slice(7, 27);
+      const token = auth.slice(7).trim();
+      const parts = token.split('.');
+      if (parts.length === 3 && parts[1]) {
+        try {
+          let b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+          while (b64.length % 4) b64 += '=';
+          const payload = JSON.parse(atob(b64)) as { sub?: unknown; user_id?: unknown };
+          const sub = typeof payload.sub === 'string'
+            ? payload.sub
+            : (typeof payload.user_id === 'string' ? payload.user_id : '');
+          if (sub) {
+            return 'uid:' + sub;
+          }
+        } catch {
+          // Fall through to signature suffix + IP isolation
+        }
+      }
+      return 'tok:' + token.slice(-16) + ':' + rateLimitKeys.byIp(request);
     }
     return rateLimitKeys.byIp(request);
   },

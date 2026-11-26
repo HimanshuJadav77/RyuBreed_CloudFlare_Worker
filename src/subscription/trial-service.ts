@@ -249,6 +249,7 @@ export class TrialService {
             trialStartedAt: startAt.toISOString(),
             trialEndsAt: endAt.toISOString(),
             subscriptionStatus: 'trial',
+            activeSubscriptionId: null,
             planTier: 'smart199',
             licenseKey,
             updatedAt: nowIso(),
@@ -257,6 +258,7 @@ export class TrialService {
             'trialStartedAt',
             'trialEndsAt',
             'subscriptionStatus',
+            'activeSubscriptionId',
             'planTier',
             'licenseKey',
             'updatedAt',
@@ -315,13 +317,16 @@ export class TrialService {
   async revokeSubscription(instituteId: string, reason: string, adminUid: string) {
     const institute = await this.firestore.getDocument<{
       subscriptionStatus?: string;
+      activeSubscriptionId?: string | null;
     }>(`institutes/${instituteId}`);
 
     if (!institute) {
       throw new NotFoundError(`Institute ${instituteId} not found`);
     }
 
-    await this.firestore.commitBatchWrites([
+    const writes: Array<{
+      update: { name: string; fields: Record<string, unknown>; updateMask?: string[] };
+    }> = [
       {
         update: {
           name: `institutes/${instituteId}`,
@@ -357,7 +362,25 @@ export class TrialService {
           },
         },
       },
-    ]);
+    ];
+
+    if (institute.activeSubscriptionId) {
+      const subDoc = await this.firestore.getDocument(`subscriptions/${institute.activeSubscriptionId}`);
+      if (subDoc) {
+        writes.push({
+          update: {
+            name: `subscriptions/${institute.activeSubscriptionId}`,
+            fields: {
+              status: 'revoked',
+              updatedAt: nowIso(),
+            },
+            updateMask: ['status', 'updatedAt'],
+          },
+        });
+      }
+    }
+
+    await this.firestore.commitBatchWrites(writes);
 
     return {
       success: true,

@@ -111,7 +111,15 @@ async function getCryptoKey(jwk: JwkKey): Promise<CryptoKey> {
  * STRICTLY FAILS CLOSED on API/network error to guarantee security.
  */
 async function checkUserRevocation(env: Env, uid: string, authTime?: number): Promise<void> {
-  // If service account is unconfigured:
+  // Explicitly allow skipping revocation checks only in test mode or with test project credentials
+  const isTestBypass =
+    (env.ENVIRONMENT === 'test' || env.FIREBASE_PROJECT_ID === 'test-project-id') &&
+    (env.SKIP_REVOCATION_CHECK === true || env.SKIP_REVOCATION_CHECK === 'true');
+  if (isTestBypass) {
+    return;
+  }
+
+  // Fail closed if service account is unconfigured
   if (!env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY) {
     const isTestEnv = env.ENVIRONMENT === 'test' ||
                       env.SKIP_REVOCATION_CHECK === true ||
@@ -119,12 +127,12 @@ async function checkUserRevocation(env: Env, uid: string, authTime?: number): Pr
     if (isTestEnv) {
       return;
     }
-    // FAIL CLOSED in production: missing credentials is an unrecoverable security misconfiguration
     throw new UnauthorizedError('Authentication verification service misconfigured in production: missing service account credentials');
   }
 
   const now = Date.now();
-  const cached = revocationCache.get(uid);
+  const cacheKey = `${env.FIREBASE_PROJECT_ID || 'default'}:${uid}`;
+  const cached = revocationCache.get(cacheKey);
   if (cached && cached.expiresAt > now) {
     if (cached.disabled) {
       throw new UnauthorizedError('Account has been disabled. Please contact support.');
@@ -137,11 +145,10 @@ async function checkUserRevocation(env: Env, uid: string, authTime?: number): Pr
 
   try {
     const accessToken = await getGoogleOAuthToken(env);
-    const lookupUrl = env.FIREBASE_WEB_API_KEY
-      ? `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(env.FIREBASE_WEB_API_KEY)}`
-      : 'https://identitytoolkit.googleapis.com/v1/accounts:lookup';
+    const projectId = env.FIREBASE_PROJECT_ID;
+    const lookupUrl = `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:lookup`;
 
-    // Use Firebase Auth REST API to get user info
+    // Query project-scoped Identity Toolkit REST API using OAuth2 service account token
     const res = await fetch(
       lookupUrl,
       {
@@ -156,14 +163,8 @@ async function checkUserRevocation(env: Env, uid: string, authTime?: number): Pr
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      console.warn(`User status lookup warning for ${uid}: HTTP ${res.status} ${errText}`);
-      // If upstream Google Identity Toolkit API is temporarily unavailable or requires activation,
-      // allow the cryptographically verified RS256 token to proceed and cache temporarily.
-      revocationCache.set(uid, {
-        disabled: false,
-        expiresAt: now + 60 * 1000,
-      });
-      return;
+      console.error(`Revocation check failed for ${uid}: HTTP ${res.status} ${errText}`);
+      throw new UnauthorizedError('Authentication verification service unavailable. Please retry.');
     }
 
     const data = await res.json() as { users?: Array<{ disabled?: boolean; validSince?: string }> };
@@ -175,7 +176,7 @@ async function checkUserRevocation(env: Env, uid: string, authTime?: number): Pr
     const disabled = user.disabled === true;
     const validSinceSec = user.validSince ? parseInt(user.validSince, 10) : undefined;
 
-    revocationCache.set(uid, {
+    revocationCache.set(cacheKey, {
       disabled,
       validSince: validSinceSec,
       expiresAt: now + REVOCATION_CACHE_TTL,
@@ -193,7 +194,6 @@ async function checkUserRevocation(env: Env, uid: string, authTime?: number): Pr
       throw e;
     }
     console.error(`Revocation check error for ${uid}:`, e);
-    // FAIL CLOSED on network/unexpected error
     throw new UnauthorizedError('Authentication verification temporarily unavailable. Please retry.');
   }
 }

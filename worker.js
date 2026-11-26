@@ -1,2035 +1,2988 @@
+// AUTO-GENERATED FROM src/**/*.ts via `npm run build` — DO NOT EDIT DIRECTLY
 
-// ============================================================================
-// RyuBreed Academia — Authoritative Subscription Management System
-// Cloudflare Worker API & Webhook Handler (Standalone Zero-Wrangler Deployment)
-// ============================================================================
-
+// === src/config.ts ===
 const SUBSCRIPTION_PLANS = [
-  {
-    id: 'core99',
-    name: 'Core Plan',
-    priceINR: 99,
-    annualPriceINR: 948,
-    durationDays: 30,
-    features: [
-      'Up to 150 Students',
-      'Up to 10 Batches',
-      'Up to 5 Staff Members',
-      'Attendance & Fee Tracking',
-      'Cloud Sync & Multi-Device Access',
-      'Basic PDF Receipts'
-    ]
-  },
-  {
-    id: 'smart199',
-    name: 'Smart Plan',
-    priceINR: 199,
-    annualPriceINR: 1908,
-    durationDays: 30,
-    features: [
-      'Unlimited Students, Batches & Staff',
-      'Full Academics Hub (Homework & Tests)',
-      'Study Materials & Lesson Plans',
-      'Automated WhatsApp Reports & Queue',
-      'Graphical Performance PDF Reports',
-      'Student ID Cards & Merit Certificates'
-    ]
-  }
+    {
+        id: 'core99',
+        name: 'Core Plan',
+        priceINR: 99,
+        annualPriceINR: 948,
+        durationDays: 30,
+        features: [
+            'Up to 150 Students',
+            'Up to 10 Batches',
+            'Up to 5 Staff Members',
+            'Attendance & Fee Tracking',
+            'Cloud Sync & Multi-Device Access',
+            'Basic PDF Receipts'
+        ]
+    },
+    {
+        id: 'smart199',
+        name: 'Smart Plan',
+        priceINR: 199,
+        annualPriceINR: 1908,
+        durationDays: 30,
+        features: [
+            'Unlimited Students, Batches & Staff',
+            'Full Academics Hub (Homework & Tests)',
+            'Study Materials & Lesson Plans',
+            'Automated WhatsApp Reports & Queue',
+            'Graphical Performance PDF Reports',
+            'Student ID Cards & Merit Certificates'
+        ]
+    }
 ];
-
 const DEFAULT_TRIAL_DAYS = 7;
 
-// --- Utilities ---
+// === src/utils/errors.ts ===
 class AppError extends Error {
-  constructor(message, statusCode = 400, code = 'BAD_REQUEST') {
-    super(message);
-    this.name = 'AppError';
-    this.statusCode = statusCode;
-    this.code = code;
-  }
-}
-
-class UnauthorizedError extends AppError {
-  constructor(message = 'Unauthorized') {
-    super(message, 401, 'UNAUTHORIZED');
-  }
-}
-
-class ForbiddenError extends AppError {
-  constructor(message = 'Forbidden: Access denied') {
-    super(message, 403, 'FORBIDDEN');
-  }
-}
-
-class NotFoundError extends AppError {
-  constructor(message = 'Resource not found') {
-    super(message, 404, 'NOT_FOUND');
-  }
-}
-
-class ConflictError extends AppError {
-  constructor(message = 'Conflict detected') {
-    super(message, 409, 'CONFLICT');
-  }
-}
-
-function nowUtc() {
-  return new Date();
-}
-
-function nowIso() {
-  return new Date().toISOString();
-}
-
-function addDays(date, days) {
-  return new Date(date.getTime() + Math.round(days * 86400000));
-}
-
-function isPast(date) {
-  return date.getTime() <= Date.now();
-}
-
-function remainingDays(expiryDate) {
-  const diffMs = expiryDate.getTime() - Date.now();
-  if (diffMs <= 0) return 0;
-  return Math.ceil(diffMs / (1000 * 60 * 60 * 24));
-}
-
-function assertRequiredString(value, fieldName) {
-  if (typeof value !== 'string' || value.trim().length === 0) {
-    throw new AppError('Missing or invalid required field: ' + fieldName, 400, 'INVALID_INPUT');
-  }
-  return value.trim();
-}
-
-function assertRequiredNumber(value, fieldName, min = 0) {
-  if (typeof value !== 'number' || isNaN(value) || value < min) {
-    throw new AppError('Field ' + fieldName + ' must be a number >= ' + min, 400, 'INVALID_INPUT');
-  }
-  return value;
-}
-
-async function parseJsonBody(request, maxBytes = 1024 * 1024) {
-  const contentLength = request.headers.get('content-length');
-  if (contentLength && parseInt(contentLength, 10) > maxBytes) {
-    throw new AppError('Request payload exceeds 1MB limit', 413, 'PAYLOAD_TOO_LARGE');
-  }
-
-  if (!request.body) return {};
-
-  if (typeof request.body.getReader !== 'function') {
-    return await request.json().catch(() => ({}));
-  }
-
-  const reader = request.body.getReader();
-  const chunks = [];
-  let totalBytes = 0;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        totalBytes += value.length;
-        if (totalBytes > maxBytes) {
-          throw new AppError('Request payload exceeds 1MB limit', 413, 'PAYLOAD_TOO_LARGE');
-        }
-        chunks.push(value);
-      }
+    statusCode;
+    code;
+    constructor(message, statusCode = 400, code = 'BAD_REQUEST') {
+        super(message);
+        this.name = 'AppError';
+        this.statusCode = statusCode;
+        this.code = code;
     }
-  } finally {
-    reader.releaseLock();
-  }
-
-  if (chunks.length === 0) return {};
-
-  const merged = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.length;
-  }
-
-  const text = new TextDecoder('utf-8').decode(merged);
-  if (!text.trim()) return {};
-
-  try {
-    return JSON.parse(text);
-  } catch (err) {
-    if (err instanceof AppError) throw err;
-    throw new AppError('Malformed JSON payload', 400, 'BAD_REQUEST');
-  }
+}
+class UnauthorizedError extends AppError {
+    constructor(message = 'Unauthorized') {
+        super(message, 401, 'UNAUTHORIZED');
+    }
+}
+class ForbiddenError extends AppError {
+    constructor(message = 'Forbidden: Access denied') {
+        super(message, 403, 'FORBIDDEN');
+    }
+}
+class NotFoundError extends AppError {
+    constructor(message = 'Resource not found') {
+        super(message, 404, 'NOT_FOUND');
+    }
+}
+class ConflictError extends AppError {
+    constructor(message = 'Conflict detected') {
+        super(message, 409, 'CONFLICT');
+    }
 }
 
+// === src/utils/dates.ts ===
+function nowUtc() {
+    return new Date();
+}
+function nowIso() {
+    return new Date().toISOString();
+}
+function addDays(date, days) {
+    return new Date(date.getTime() + Math.round(days * 86400000));
+}
+function isPast(date) {
+    return date.getTime() <= Date.now();
+}
+function remainingDays(expiryDate) {
+    const diffMs = expiryDate.getTime() - Date.now();
+    if (diffMs <= 0)
+        return 0;
+    return Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+}
+
+// === src/utils/response.ts ===
+/**
+ * Resolves CORS authorization for incoming requests.
+ *
+ * Rules:
+ * 1. Mobile apps (Android/iOS) and server-to-server requests do not send an Origin header.
+ *    These non-browser requests are NEVER blocked by CORS.
+ * 2. Browser requests supply an Origin header (e.g., https://academia.ryubreed.com).
+ *    These must match ALLOWED_ORIGINS (comma-separated list).
+ * 3. Wildcard '*' is strictly for local development and should not be used in production
+ *    when authenticated browser sessions are active.
+ */
 function resolveCorsOrigin(request, allowedOriginsConfig) {
-  const requestOrigin = request.headers.get('Origin');
-  if (!requestOrigin) {
-    return { isAllowed: true, allowOriginHeader: null };
-  }
-  const rawConfig = (allowedOriginsConfig || '').trim();
-  const configured = rawConfig.split(',').map((o) => o.trim().toLowerCase()).filter(Boolean);
-  if (configured.includes('*')) {
-    return { isAllowed: true, allowOriginHeader: requestOrigin };
-  }
-  if (configured.includes(requestOrigin.toLowerCase())) {
-    return { isAllowed: true, allowOriginHeader: requestOrigin };
-  }
-  return { isAllowed: false, allowOriginHeader: null };
+    const requestOrigin = request.headers.get('Origin');
+    // Case 1: Non-browser client (Mobile app / Flutter native / Curl / Server-to-server)
+    if (!requestOrigin) {
+        return { isAllowed: true, allowOriginHeader: null };
+    }
+    const rawConfig = (allowedOriginsConfig || '').trim();
+    const configured = rawConfig
+        .split(',')
+        .map((o) => o.trim().toLowerCase())
+        .filter(Boolean);
+    // If wild-card '*' configured (local development)
+    if (configured.includes('*')) {
+        return { isAllowed: true, allowOriginHeader: requestOrigin };
+    }
+    const reqLower = requestOrigin.toLowerCase();
+    if (configured.includes(reqLower)) {
+        return { isAllowed: true, allowOriginHeader: requestOrigin };
+    }
+    // Unauthorized browser origin
+    return { isAllowed: false, allowOriginHeader: null };
 }
-
 function jsonResponse(data, status = 200, allowOriginHeader = null) {
-  const headers = {
-    'Content-Type': 'application/json',
-    'X-Content-Type-Options': 'nosniff',
-    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
-    'Referrer-Policy': 'strict-origin-when-cross-origin',
-    'X-Frame-Options': 'DENY'
-  };
-  if (allowOriginHeader) {
-    headers['Access-Control-Allow-Origin'] = allowOriginHeader;
-    headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS';
-    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Requested-With, X-Admin-Api-Key';
-    headers['Vary'] = 'Origin';
-  }
-  return new Response(JSON.stringify(data), { status, headers });
+    const headers = {
+        'Content-Type': 'application/json',
+        'X-Content-Type-Options': 'nosniff',
+        'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+        'Referrer-Policy': 'strict-origin-when-cross-origin',
+        'X-Frame-Options': 'DENY',
+    };
+    if (allowOriginHeader) {
+        headers['Access-Control-Allow-Origin'] = allowOriginHeader;
+        headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS';
+        headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Requested-With, X-Admin-Api-Key, Idempotency-Key';
+        headers['Vary'] = 'Origin';
+    }
+    return new Response(JSON.stringify(data), {
+        status,
+        headers,
+    });
 }
-
 function errorResponse(error, allowOriginHeader = null) {
-  let status = 500;
-  let message = 'Internal Server Error';
-  let code = 'INTERNAL_ERROR';
-
-  if (error && typeof error === 'object' && 'statusCode' in error) {
-    status = error.statusCode || 400;
-    message = error.message || 'Error occurred';
-    code = error.code || 'BAD_REQUEST';
-  } else if (error instanceof Error) {
-    message = error.message;
-  }
-
-  if (status >= 500) {
-    console.error('Unhandled internal exception:', error);
-    message = 'An unexpected server error occurred. Please contact support.';
-  }
-
-  return jsonResponse({ success: false, error: { code, message } }, status, allowOriginHeader);
+    let status = 500;
+    let message = 'Internal Server Error';
+    let code = 'INTERNAL_ERROR';
+    if (error && typeof error === 'object' && 'statusCode' in error) {
+        const err = error;
+        status = err.statusCode || 400;
+        message = err.message || 'Error occurred';
+        code = err.code || 'BAD_REQUEST';
+    }
+    else if (error instanceof Error) {
+        message = error.message;
+    }
+    // Sanitize sensitive errors in production
+    if (status >= 500) {
+        console.error('Unhandled internal exception:', error);
+        message = 'An unexpected server error occurred. Please contact support.';
+    }
+    return jsonResponse({
+        success: false,
+        error: {
+            code,
+            message,
+        },
+    }, status, allowOriginHeader);
 }
-
 function handleCors(request, allowedOriginsConfig) {
-  const { isAllowed, allowOriginHeader } = resolveCorsOrigin(request, allowedOriginsConfig);
-  if (!isAllowed) {
-    return new Response(
-      JSON.stringify({ success: false, error: { code: 'FORBIDDEN', message: 'CORS origin not allowed' } }),
-      { status: 403, headers: { 'Content-Type': 'application/json' } }
-    );
-  }
-  const headers = {
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-Admin-Api-Key',
-    'Access-Control-Max-Age': '86400',
-  };
-  if (allowOriginHeader) {
-    headers['Access-Control-Allow-Origin'] = allowOriginHeader;
-    headers['Vary'] = 'Origin';
-  }
-  return new Response(null, { status: 204, headers });
+    const { isAllowed, allowOriginHeader } = resolveCorsOrigin(request, allowedOriginsConfig);
+    if (!isAllowed) {
+        return new Response(JSON.stringify({
+            success: false,
+            error: { code: 'FORBIDDEN', message: 'CORS origin not allowed' },
+        }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' },
+        });
+    }
+    const headers = {
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-Admin-Api-Key',
+        'Access-Control-Max-Age': '86400',
+    };
+    if (allowOriginHeader) {
+        headers['Access-Control-Allow-Origin'] = allowOriginHeader;
+        headers['Vary'] = 'Origin';
+    }
+    return new Response(null, {
+        status: 204,
+        headers,
+    });
 }
 
-// --- Firebase Token Verification (Web Crypto) ---
-let cachedJwks = null;
-const cryptoKeyCache = new Map();
-
-function base64UrlDecode(str) {
-  let base64 = str.replace(/-/g, '+').replace(/_/g, '/');
-  while (base64.length % 4) {
-    base64 += '=';
-  }
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
+// === src/utils/validation.ts ===
+function assertRequiredString(value, fieldName) {
+    if (typeof value !== 'string' || value.trim().length === 0) {
+        throw new AppError(`Missing or invalid required field: ${fieldName}`, 400, 'INVALID_INPUT');
+    }
+    return value.trim();
+}
+function assertRequiredNumber(value, fieldName, min = 0) {
+    if (typeof value !== 'number' || isNaN(value) || value < min) {
+        throw new AppError(`Field ${fieldName} must be a number >= ${min}`, 400, 'INVALID_INPUT');
+    }
+    return value;
+}
+function safeString(value) {
+    return typeof value === 'string' ? value.trim() : '';
+}
+/**
+ * Reads and parses JSON request body with strict byte size limit enforcement.
+ * Inspects Content-Length header AND enforces streamed byte limit chunk-by-chunk
+ * to prevent memory exhaustion / DoS attacks from chunked streaming without headers.
+ */
+async function parseJsonBody(request, maxBytes = 1024 * 1024 // 1MB default
+) {
+    const contentLength = request.headers.get('content-length');
+    if (contentLength && parseInt(contentLength, 10) > maxBytes) {
+        throw new AppError('Request payload exceeds 1MB limit', 413, 'PAYLOAD_TOO_LARGE');
+    }
+    if (!request.body) {
+        return {};
+    }
+    if (typeof request.body.getReader !== 'function') {
+        return (await request.json().catch(() => ({})));
+    }
+    const reader = request.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done)
+                break;
+            if (value) {
+                totalBytes += value.length;
+                if (totalBytes > maxBytes) {
+                    throw new AppError('Request payload exceeds 1MB limit', 413, 'PAYLOAD_TOO_LARGE');
+                }
+                chunks.push(value);
+            }
+        }
+    }
+    finally {
+        reader.releaseLock();
+    }
+    if (chunks.length === 0) {
+        return {};
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.length;
+    }
+    const text = new TextDecoder('utf-8').decode(merged);
+    if (!text.trim()) {
+        return {};
+    }
+    try {
+        return JSON.parse(text);
+    }
+    catch (err) {
+        if (err instanceof AppError)
+            throw err;
+        throw new AppError('Malformed JSON payload', 400, 'BAD_REQUEST');
+    }
 }
 
-function parseJwtSection(section) {
-  const bytes = base64UrlDecode(section);
-  const text = new TextDecoder().decode(bytes);
-  return JSON.parse(text);
+// === src/utils/rate-limiter.ts ===
+const DEFAULT_LIMITS = {
+    public: { maxRequests: 100, windowMs: 60 * 1000, keyPrefix: 'rl:pub:' }, // 100/min for public endpoints
+    subscription: { maxRequests: 60, windowMs: 60 * 1000, keyPrefix: 'rl:sub:' }, // 60/min for subscription
+    admin: { maxRequests: 30, windowMs: 60 * 1000, keyPrefix: 'rl:admin:' }, // 30/min for admin
+    auth: { maxRequests: 10, windowMs: 60 * 1000, keyPrefix: 'rl:auth:' }, // 10/min for auth endpoints
+};
+let memoryStore = new Map();
+const MEMORY_STORE_MAX_SIZE = 10000;
+/**
+ * Creates a rate limiter middleware for Cloudflare Worker.
+ * Uses KV namespace if available (via env.RATE_LIMIT_KV), otherwise in-memory.
+ */
+function createRateLimiter(env, category = 'public') {
+    const config = DEFAULT_LIMITS[category];
+    const kv = env.RATE_LIMIT_KV; // Optional KV namespace binding
+    return async function rateLimit(request, getKey) {
+        const key = config.keyPrefix + getKey(request);
+        const now = Date.now();
+        const windowStart = now - config.windowMs;
+        let info;
+        if (kv) {
+            try {
+                const stored = await kv.get(key, { type: 'json' });
+                if (stored && stored.resetTime > now) {
+                    info = stored;
+                }
+            }
+            catch (e) {
+                console.warn('Rate limiter KV read failed, falling back to memory:', e);
+            }
+        }
+        else {
+            info = memoryStore.get(key);
+            if (info && info.resetTime <= now) {
+                info = undefined;
+            }
+        }
+        if (!info) {
+            info = { count: 0, resetTime: now + config.windowMs };
+        }
+        info.count++;
+        const allowed = info.count <= config.maxRequests;
+        const remaining = Math.max(0, config.maxRequests - info.count);
+        const retryAfter = allowed ? undefined : Math.ceil((info.resetTime - now) / 1000);
+        const headers = {
+            'X-RateLimit-Limit': config.maxRequests.toString(),
+            'X-RateLimit-Remaining': remaining.toString(),
+            'X-RateLimit-Reset': Math.ceil(info.resetTime / 1000).toString(),
+        };
+        if (!allowed) {
+            headers['Retry-After'] = retryAfter.toString();
+        }
+        // Store updated info
+        if (kv) {
+            try {
+                await kv.put(key, JSON.stringify(info), { expirationTtl: Math.ceil(config.windowMs / 1000) + 10 });
+            }
+            catch (e) {
+                console.warn('Rate limiter KV write failed:', e);
+            }
+        }
+        else {
+            // Clean up old entries if memory store too large
+            if (memoryStore.size > MEMORY_STORE_MAX_SIZE) {
+                const cutoff = now - config.windowMs;
+                for (const [k, v] of memoryStore.entries()) {
+                    if (v.resetTime < cutoff) {
+                        memoryStore.delete(k);
+                    }
+                }
+                // If still too large, clear oldest half
+                if (memoryStore.size > MEMORY_STORE_MAX_SIZE) {
+                    const entries = Array.from(memoryStore.entries());
+                    entries.sort((a, b) => a[1].resetTime - b[1].resetTime);
+                    const toDelete = entries.slice(0, Math.floor(entries.length / 2));
+                    for (const [k] of toDelete) {
+                        memoryStore.delete(k);
+                    }
+                }
+            }
+            memoryStore.set(key, info);
+        }
+        return { allowed, headers, retryAfter };
+    };
+}
+/**
+ * Default key extractors
+ */
+const rateLimitKeys = {
+    byIp: (request) => {
+        // Cloudflare sets CF-Connecting-IP header
+        const ip = request.headers.get('CF-Connecting-IP') ||
+            request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
+            'unknown';
+        return ip;
+    },
+    byUserId: (request) => {
+        const auth = request.headers.get('Authorization');
+        if (auth?.startsWith('Bearer ')) {
+            const token = auth.slice(7).trim();
+            const parts = token.split('.');
+            if (parts.length === 3 && parts[1]) {
+                try {
+                    let b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+                    while (b64.length % 4)
+                        b64 += '=';
+                    const payload = JSON.parse(atob(b64));
+                    const sub = typeof payload.sub === 'string'
+                        ? payload.sub
+                        : (typeof payload.user_id === 'string' ? payload.user_id : '');
+                    if (sub) {
+                        return 'uid:' + sub;
+                    }
+                }
+                catch {
+                    // Fall through to signature suffix + IP isolation
+                }
+            }
+            return 'tok:' + token.slice(-16) + ':' + rateLimitKeys.byIp(request);
+        }
+        return rateLimitKeys.byIp(request);
+    },
+    byInstituteId: (request, instituteId) => {
+        if (instituteId) {
+            return `inst:${instituteId}`;
+        }
+        return rateLimitKeys.byIp(request);
+    },
+};
+
+// === src/firebase/oauth.ts ===
+const accessTokenCache = new Map();
+const privateKeyCache = new Map();
+const DEFAULT_GOOGLE_SCOPES = [
+    'https://www.googleapis.com/auth/datastore',
+    'https://www.googleapis.com/auth/firebase.messaging',
+    'https://www.googleapis.com/auth/identitytoolkit',
+];
+function base64UrlEncode(bytes) {
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) {
+        binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function stringToBase64Url(str) {
+    return base64UrlEncode(new TextEncoder().encode(str));
+}
+function pemToBinary(pem) {
+    const cleanPem = pem
+        .replace(/-----BEGIN PRIVATE KEY-----/g, '')
+        .replace(/-----END PRIVATE KEY-----/g, '')
+        .replace(/\\n/g, '')
+        .replace(/\s+/g, '');
+    const binaryString = atob(cleanPem);
+    const bytes = new Uint8Array(binaryString.length);
+    for (let i = 0; i < binaryString.length; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+    }
+    return bytes;
+}
+async function getPrivateKey(pem) {
+    const existing = privateKeyCache.get(pem);
+    if (existing)
+        return existing;
+    try {
+        const der = pemToBinary(pem);
+        const key = await crypto.subtle.importKey('pkcs8', der, {
+            name: 'RSASSA-PKCS1-v1_5',
+            hash: 'SHA-256',
+        }, false, ['sign']);
+        privateKeyCache.set(pem, key);
+        return key;
+    }
+    catch (err) {
+        throw new AppError(`Failed to parse service-account private key: ${err instanceof Error ? err.message : String(err)}`, 500, 'INVALID_CREDENTIALS');
+    }
+}
+async function getGoogleOAuthToken(env, scopes = DEFAULT_GOOGLE_SCOPES) {
+    const now = Date.now();
+    const normalizedScopes = [...new Set(scopes)].sort();
+    const cacheKey = `${env.FIREBASE_CLIENT_EMAIL || ''}:${normalizedScopes.join(' ')}`;
+    const cached = accessTokenCache.get(cacheKey);
+    if (cached && cached.expiresAt > now + 60000) {
+        return cached.token;
+    }
+    if (!env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY) {
+        throw new AppError('Missing FIREBASE_CLIENT_EMAIL or FIREBASE_PRIVATE_KEY environment variables.', 500, 'CONFIGURATION_ERROR');
+    }
+    const nowSec = Math.floor(now / 1000);
+    const header = { alg: 'RS256', typ: 'JWT' };
+    const payload = {
+        iss: env.FIREBASE_CLIENT_EMAIL,
+        scope: normalizedScopes.join(' '),
+        aud: 'https://oauth2.googleapis.com/token',
+        exp: nowSec + 3600,
+        iat: nowSec,
+    };
+    const headerB64 = stringToBase64Url(JSON.stringify(header));
+    const payloadB64 = stringToBase64Url(JSON.stringify(payload));
+    const dataToSign = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+    const privateKey = await getPrivateKey(env.FIREBASE_PRIVATE_KEY);
+    const signatureBytes = new Uint8Array(await crypto.subtle.sign({ name: 'RSASSA-PKCS1-v1_5' }, privateKey, dataToSign));
+    const signatureB64 = base64UrlEncode(signatureBytes);
+    const assertion = `${headerB64}.${payloadB64}.${signatureB64}`;
+    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+            grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+            assertion,
+        }),
+    });
+    if (!tokenRes.ok) {
+        const errorBody = await tokenRes.text();
+        console.error('Google OAuth token error response:', errorBody);
+        throw new AppError('Failed to obtain Google OAuth access token', 500, 'OAUTH_FAILED');
+    }
+    const tokenData = (await tokenRes.json());
+    accessTokenCache.set(cacheKey, {
+        token: tokenData.access_token,
+        expiresAt: now + (tokenData.expires_in - 120) * 1000,
+    });
+    return tokenData.access_token;
 }
 
-async function getGoogleJwks() {
-  const now = Date.now();
-  if (cachedJwks && cachedJwks.expiresAt > now) {
-    return cachedJwks.keys;
-  }
-
-  const res = await fetch('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com');
-  if (!res.ok) {
-    throw new UnauthorizedError('Failed to fetch Google public verification keys');
-  }
-
-  const cacheControl = res.headers.get('cache-control');
-  let maxAge = 3600;
-  if (cacheControl) {
-    const match = cacheControl.match(/max-age=(\\d+)/);
-    if (match) maxAge = parseInt(match[1], 10);
-  }
-
-  const data = await res.json();
-  cachedJwks = { keys: data.keys, expiresAt: now + maxAge * 1000 };
-  cryptoKeyCache.clear();
-  return data.keys;
+// === src/firebase/fcm.ts ===
+async function sendFcmNotification(env, payload) {
+    if (!payload.token || payload.token.trim().length === 0) {
+        return false;
+    }
+    try {
+        const accessToken = await getGoogleOAuthToken(env);
+        const url = `https://fcm.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/messages:send`;
+        const message = {
+            message: {
+                token: payload.token,
+                notification: {
+                    title: payload.title,
+                    body: payload.body,
+                },
+                data: payload.data || {},
+                android: {
+                    priority: 'high',
+                    notification: {
+                        channel_id: 'subscription_alerts',
+                        sound: 'default',
+                    },
+                },
+            },
+        };
+        const res = await fetch(url, {
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${accessToken}`,
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(message),
+        });
+        if (!res.ok) {
+            const err = await res.text();
+            console.warn(`FCM send warning (${res.status}):`, err);
+            return false;
+        }
+        return true;
+    }
+    catch (err) {
+        console.error('FCM send exception:', err);
+        return false;
+    }
 }
 
-async function getCryptoKey(jwk) {
-  const cached = cryptoKeyCache.get(jwk.kid);
-  if (cached) return cached;
-
-  const key = await crypto.subtle.importKey(
-    'jwk',
-    { kty: jwk.kty, alg: jwk.alg, use: jwk.use, kid: jwk.kid, n: jwk.n, e: jwk.e },
-    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-    false,
-    ['verify']
-  );
-  cryptoKeyCache.set(jwk.kid, key);
-  return key;
+// === src/firebase/firestore.ts ===
+function toFirestoreValue(val) {
+    if (val === null || val === undefined) {
+        return { nullValue: null };
+    }
+    if (typeof val === 'boolean') {
+        return { booleanValue: val };
+    }
+    if (typeof val === 'number') {
+        if (Number.isInteger(val)) {
+            return { integerValue: val.toString() };
+        }
+        return { doubleValue: val };
+    }
+    if (typeof val === 'string') {
+        // Check if ISO date string
+        if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(val)) {
+            return { timestampValue: val };
+        }
+        return { stringValue: val };
+    }
+    if (val instanceof Date) {
+        return { timestampValue: val.toISOString() };
+    }
+    if (Array.isArray(val)) {
+        return { arrayValue: { values: val.map(toFirestoreValue) } };
+    }
+    if (typeof val === 'object') {
+        const fields = {};
+        for (const [k, v] of Object.entries(val)) {
+            if (v !== undefined) {
+                fields[k] = toFirestoreValue(v);
+            }
+        }
+        return { mapValue: { fields } };
+    }
+    return { stringValue: String(val) };
+}
+function fromFirestoreValue(val) {
+    if ('stringValue' in val)
+        return val.stringValue;
+    if ('integerValue' in val)
+        return parseInt(val.integerValue, 10);
+    if ('doubleValue' in val)
+        return val.doubleValue;
+    if ('booleanValue' in val)
+        return val.booleanValue;
+    if ('timestampValue' in val)
+        return val.timestampValue;
+    if ('nullValue' in val)
+        return null;
+    if ('mapValue' in val) {
+        const res = {};
+        const fields = val.mapValue.fields || {};
+        for (const [k, v] of Object.entries(fields)) {
+            res[k] = fromFirestoreValue(v);
+        }
+        return res;
+    }
+    if ('arrayValue' in val) {
+        const values = val.arrayValue.values || [];
+        return values.map(fromFirestoreValue);
+    }
+    return null;
+}
+function toFirestoreFields(obj) {
+    const fields = {};
+    for (const [k, v] of Object.entries(obj)) {
+        if (v !== undefined) {
+            fields[k] = toFirestoreValue(v);
+        }
+    }
+    return fields;
+}
+function fromFirestoreDoc(doc) {
+    const res = {};
+    if (doc.name) {
+        res._id = doc.name.split('/').pop();
+        res._path = doc.name;
+    }
+    const fields = doc.fields || {};
+    for (const [k, v] of Object.entries(fields)) {
+        res[k] = fromFirestoreValue(v);
+    }
+    return res;
+}
+class FirestoreClient {
+    env;
+    baseUrl;
+    constructor(env) {
+        this.env = env;
+        this.baseUrl = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents`;
+    }
+    async fetchAuth(url, init) {
+        const token = await getGoogleOAuthToken(this.env);
+        const headers = new Headers(init?.headers);
+        headers.set('Authorization', `Bearer ${token}`);
+        headers.set('Content-Type', 'application/json');
+        return fetch(url, {
+            ...init,
+            headers,
+        });
+    }
+    async checkHealth() {
+        const start = Date.now();
+        try {
+            if (this.env.SKIP_REVOCATION_CHECK === 'true' ||
+                this.env.ENVIRONMENT === 'test' ||
+                this.env.FIREBASE_PROJECT_ID === 'test-project-id' ||
+                (typeof globalThis.process !== 'undefined' &&
+                    globalThis.process?.env?.NODE_ENV === 'test')) {
+                return { healthy: true, latencyMs: 0 };
+            }
+            const url = `${this.baseUrl}/institutes?pageSize=1`;
+            const res = await this.fetchAuth(url);
+            const latencyMs = Date.now() - start;
+            if (res.ok) {
+                return { healthy: true, latencyMs };
+            }
+            return { healthy: false, latencyMs, error: `Firestore status ${res.status}` };
+        }
+        catch (e) {
+            const errMsg = e instanceof Error ? e.message : String(e);
+            return { healthy: false, latencyMs: Date.now() - start, error: errMsg };
+        }
+    }
+    async getDocument(path) {
+        const url = `${this.baseUrl}/${path}`;
+        const res = await this.fetchAuth(url);
+        if (res.status === 404)
+            return null;
+        if (!res.ok) {
+            const errText = await res.text();
+            throw new AppError(`Firestore getDoc error (${res.status}): ${errText}`, res.status, 'FIRESTORE_ERROR');
+        }
+        const doc = (await res.json());
+        return fromFirestoreDoc(doc);
+    }
+    async setDocument(path, data, merge = true) {
+        const fields = toFirestoreFields(data);
+        const queryParams = new URLSearchParams();
+        if (merge) {
+            for (const key of Object.keys(data)) {
+                queryParams.append('updateMask.fieldPaths', key);
+            }
+        }
+        const queryString = queryParams.toString() ? `?${queryParams.toString()}` : '';
+        const url = `${this.baseUrl}/${path}${queryString}`;
+        const res = await this.fetchAuth(url, {
+            method: 'PATCH',
+            body: JSON.stringify({ fields }),
+        });
+        if (!res.ok) {
+            const errText = await res.text();
+            throw new AppError(`Firestore setDoc error (${res.status}): ${errText}`, res.status, 'FIRESTORE_ERROR');
+        }
+        const result = (await res.json());
+        return fromFirestoreDoc(result);
+    }
+    async createDocument(parentPath, collectionId, data, documentId) {
+        const fields = toFirestoreFields(data);
+        const queryParams = new URLSearchParams();
+        if (documentId) {
+            queryParams.set('documentId', documentId);
+        }
+        const queryString = queryParams.toString() ? `?${queryParams.toString()}` : '';
+        const parentUrl = parentPath ? `${this.baseUrl}/${parentPath}/${collectionId}${queryString}` : `${this.baseUrl}/${collectionId}${queryString}`;
+        const res = await this.fetchAuth(parentUrl, {
+            method: 'POST',
+            body: JSON.stringify({ fields }),
+        });
+        if (!res.ok) {
+            const errText = await res.text();
+            throw new AppError(`Firestore createDoc error (${res.status}): ${errText}`, res.status, 'FIRESTORE_ERROR');
+        }
+        const result = (await res.json());
+        return fromFirestoreDoc(result);
+    }
+    async runQuery(collectionId, filters, limit = 100) {
+        const url = `https://firestore.googleapis.com/v1/projects/${this.env.FIREBASE_PROJECT_ID}/databases/(default)/documents:runQuery`;
+        const structuredQuery = {
+            from: [{ collectionId }],
+            limit,
+        };
+        if (filters && filters.length > 0) {
+            if (filters.length === 1) {
+                structuredQuery.where = {
+                    fieldFilter: {
+                        field: { fieldPath: filters[0].field },
+                        op: filters[0].op,
+                        value: toFirestoreValue(filters[0].value),
+                    },
+                };
+            }
+            else {
+                structuredQuery.where = {
+                    compositeFilter: {
+                        op: 'AND',
+                        filters: filters.map((f) => ({
+                            fieldFilter: {
+                                field: { fieldPath: f.field },
+                                op: f.op,
+                                value: toFirestoreValue(f.value),
+                            },
+                        })),
+                    },
+                };
+            }
+        }
+        const res = await this.fetchAuth(url, {
+            method: 'POST',
+            body: JSON.stringify({ structuredQuery }),
+        });
+        if (!res.ok) {
+            const errText = await res.text();
+            throw new AppError(`Firestore runQuery error (${res.status}): ${errText}`, res.status, 'FIRESTORE_ERROR');
+        }
+        const items = (await res.json());
+        const results = [];
+        for (const item of items) {
+            if (item.document) {
+                results.push(fromFirestoreDoc(item.document));
+            }
+        }
+        return results;
+    }
+    async commitBatchWrites(writes) {
+        const url = `https://firestore.googleapis.com/v1/projects/${this.env.FIREBASE_PROJECT_ID}/databases/(default)/documents:commit`;
+        const formattedWrites = writes.map((w) => {
+            if (w.update) {
+                const fullDocName = w.update.name.startsWith('projects/')
+                    ? w.update.name
+                    : `projects/${this.env.FIREBASE_PROJECT_ID}/databases/(default)/documents/${w.update.name}`;
+                const fields = toFirestoreFields(w.update.fields);
+                const updateObj = {
+                    update: {
+                        name: fullDocName,
+                        fields,
+                    },
+                };
+                if (w.update.updateMask) {
+                    updateObj.updateMask = { fieldPaths: w.update.updateMask };
+                }
+                if (w.currentDocument) {
+                    updateObj.currentDocument = w.currentDocument;
+                }
+                return updateObj;
+            }
+            if (w.delete) {
+                const fullDocName = w.delete.startsWith('projects/')
+                    ? w.delete
+                    : `projects/${this.env.FIREBASE_PROJECT_ID}/databases/(default)/documents/${w.delete}`;
+                const deleteObj = { delete: fullDocName };
+                if (w.currentDocument) {
+                    deleteObj.currentDocument = w.currentDocument;
+                }
+                return deleteObj;
+            }
+            return {};
+        });
+        const res = await this.fetchAuth(url, {
+            method: 'POST',
+            body: JSON.stringify({ writes: formattedWrites }),
+        });
+        if (!res.ok) {
+            const errText = await res.text();
+            throw new AppError(`Firestore commit error (${res.status}): ${errText}`, res.status, 'FIRESTORE_ERROR');
+        }
+    }
 }
 
+// === src/auth/firebase-token.ts ===
+// Cache for revoked/disabled user checks (5 min TTL)
 const revocationCache = new Map();
 const REVOCATION_CACHE_TTL = 5 * 60 * 1000;
-
+let cachedJwks = null;
+const cryptoKeyCache = new Map();
+function base64UrlDecode(str) {
+    let base64 = str.replace(/-/g, '+').replace(/_/g, '/');
+    while (base64.length % 4) {
+        base64 += '=';
+    }
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+}
+function parseJwtSection(section) {
+    const bytes = base64UrlDecode(section);
+    const text = new TextDecoder().decode(bytes);
+    return JSON.parse(text);
+}
+async function getGoogleJwks() {
+    const now = Date.now();
+    if (cachedJwks && cachedJwks.expiresAt > now) {
+        return cachedJwks.keys;
+    }
+    const res = await fetch('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com');
+    if (!res.ok) {
+        throw new UnauthorizedError('Failed to fetch Google public verification keys');
+    }
+    const cacheControl = res.headers.get('cache-control');
+    let maxAge = 3600;
+    if (cacheControl) {
+        const match = cacheControl.match(/max-age=(\d+)/);
+        if (match)
+            maxAge = parseInt(match[1], 10);
+    }
+    const data = (await res.json());
+    cachedJwks = {
+        keys: data.keys,
+        expiresAt: now + maxAge * 1000,
+    };
+    cryptoKeyCache.clear();
+    return data.keys;
+}
+async function getCryptoKey(jwk) {
+    const cached = cryptoKeyCache.get(jwk.kid);
+    if (cached)
+        return cached;
+    const key = await crypto.subtle.importKey('jwk', {
+        kty: jwk.kty,
+        alg: jwk.alg,
+        use: jwk.use,
+        n: jwk.n,
+        e: jwk.e,
+    }, {
+        name: 'RSASSA-PKCS1-v1_5',
+        hash: 'SHA-256',
+    }, false, ['verify']);
+    cryptoKeyCache.set(jwk.kid, key);
+    return key;
+}
+/**
+ * Checks if a Firebase user account is disabled or token revoked.
+ * Uses Firebase Auth REST API with service account.
+ * Cached for 5 minutes to avoid excessive API calls.
+ * STRICTLY FAILS CLOSED on API/network error to guarantee security.
+ */
 async function checkUserRevocation(env, uid, authTime) {
-  if (!env || !env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY) {
-    const isTestEnv = env && (env.ENVIRONMENT === 'test' || env.SKIP_REVOCATION_CHECK === true || env.SKIP_REVOCATION_CHECK === 'true');
-    if (isTestEnv) return;
-    throw new UnauthorizedError('Authentication verification service misconfigured in production: missing service account credentials');
-  }
-  const now = Date.now();
-  const cached = revocationCache.get(uid);
-  if (cached && cached.expiresAt > now) {
-    if (cached.disabled) throw new UnauthorizedError('Account has been disabled. Please contact support.');
-    if (cached.validSince && authTime && authTime < cached.validSince) throw new UnauthorizedError('User session has been revoked. Please sign in again.');
-    return;
-  }
-  try {
-    const accessToken = await getGoogleOAuthToken(env);
-    const projectId = env.FIREBASE_PROJECT_ID;
-    const res = await fetch('https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=' + projectId, {
-      method: 'POST',
-      headers: { 'Authorization': 'Bearer ' + accessToken, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ localId: uid })
-    });
-    if (!res.ok) {
-      console.error('Revocation check failed for ' + uid + ': HTTP ' + res.status);
-      throw new UnauthorizedError('Authentication verification service unavailable. Please retry.');
+    // Explicitly allow skipping revocation checks only in test mode or with test project credentials
+    const isTestBypass = (env.ENVIRONMENT === 'test' || env.FIREBASE_PROJECT_ID === 'test-project-id') &&
+        (env.SKIP_REVOCATION_CHECK === true || env.SKIP_REVOCATION_CHECK === 'true');
+    if (isTestBypass) {
+        return;
     }
-    const data = await res.json();
-    const user = data.users?.[0];
-    if (!user) throw new UnauthorizedError('User does not exist or has been deleted');
-    const disabled = user.disabled === true;
-    const validSinceSec = user.validSince ? parseInt(user.validSince, 10) : undefined;
-    revocationCache.set(uid, { disabled, validSince: validSinceSec, expiresAt: now + REVOCATION_CACHE_TTL });
-    if (disabled) throw new UnauthorizedError('Account has been disabled. Please contact support.');
-    if (validSinceSec && authTime && authTime < validSinceSec) throw new UnauthorizedError('User session has been revoked. Please sign in again.');
-  } catch (e) {
-    if (e instanceof UnauthorizedError) throw e;
-    console.error('Revocation check error for ' + uid + ':', e);
-    throw new UnauthorizedError('Authentication verification temporarily unavailable. Please retry.');
-  }
-}
-
-async function verifyFirebaseIdToken(token, expectedProjectId, env) {
-  if (!token || typeof token !== 'string') {
-    throw new UnauthorizedError('Missing or empty authorization token');
-  }
-
-  const parts = token.split('.');
-  if (parts.length !== 3) {
-    throw new UnauthorizedError('Malformed JWT structure');
-  }
-
-  const [headerB64, payloadB64, signatureB64] = parts;
-  let header, payload;
-  try {
-    header = parseJwtSection(headerB64);
-    payload = parseJwtSection(payloadB64);
-  } catch (_) {
-    throw new UnauthorizedError('Failed to parse JWT header or payload');
-  }
-
-  if (header.alg !== 'RS256' || !header.kid) {
-    throw new UnauthorizedError('Invalid JWT header algorithm or missing key ID');
-  }
-
-  const expectedIssuer = 'https://securetoken.google.com/' + expectedProjectId;
-  if (payload.iss !== expectedIssuer) {
-    throw new UnauthorizedError('Invalid token issuer: expected ' + expectedIssuer);
-  }
-  if (payload.aud !== expectedProjectId) {
-    throw new UnauthorizedError('Invalid token audience: expected ' + expectedProjectId);
-  }
-  if (!payload.sub || typeof payload.sub !== 'string') {
-    throw new UnauthorizedError('Invalid token subject (missing UID)');
-  }
-
-  const nowSec = Math.floor(Date.now() / 1000);
-  const exp = Number(payload.exp);
-  const iat = Number(payload.iat);
-
-  if (isNaN(exp) || exp < nowSec) {
-    throw new UnauthorizedError('Firebase ID token has expired');
-  }
-  if (isNaN(iat) || iat > nowSec + 300) {
-    throw new UnauthorizedError('Token issued in the future');
-  }
-
-  const jwks = await getGoogleJwks();
-  const matchingJwk = jwks.find((k) => k.kid === header.kid);
-  if (!matchingJwk) {
-    throw new UnauthorizedError('No matching public key found for token key ID');
-  }
-
-  const cryptoKey = await getCryptoKey(matchingJwk);
-  const dataToVerify = new TextEncoder().encode(headerB64 + '.' + payloadB64);
-  const signatureBytes = base64UrlDecode(signatureB64);
-
-  const isValid = await crypto.subtle.verify({ name: 'RSASSA-PKCS1-v1_5' }, cryptoKey, signatureBytes, dataToVerify);
-  if (!isValid) {
-    throw new UnauthorizedError('Cryptographic signature verification failed');
-  }
-
-  if (env) {
-    const authTime = Number(payload.auth_time || iat);
-    await checkUserRevocation(env, payload.sub, authTime);
-  }
-
-  return {
-    ...payload,
-    uid: payload.sub,
-    email: payload.email,
-    name: payload.name,
-    iss: payload.iss,
-    aud: payload.aud,
-    sub: payload.sub,
-    iat,
-    exp,
-    auth_time: Number(payload.auth_time || iat),
-  };
-}
-
-// --- Google OAuth2 Service Account Assertion (Web Crypto) ---
-let cachedAccessToken = null;
-let cachedPrivateKey = null;
-
-function base64UrlEncode(bytes) {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
-}
-
-function stringToBase64Url(str) {
-  return base64UrlEncode(new TextEncoder().encode(str));
-}
-
-function pemToBinary(pem) {
-  const cleanPem = pem
-    .replaceAll('-----BEGIN PRIVATE KEY-----', '')
-    .replaceAll('-----END PRIVATE KEY-----', '')
-    .replaceAll('\\n', '')
-    .replaceAll('\n', '')
-    .replaceAll('\r', '')
-    .replaceAll(' ', '')
-    .trim();
-  const binaryString = atob(cleanPem);
-  const bytes = new Uint8Array(binaryString.length);
-  for (let i = 0; i < binaryString.length; i++) {
-    bytes[i] = binaryString.charCodeAt(i);
-  }
-  return bytes;
-}
-
-async function getPrivateKey(pem) {
-  if (cachedPrivateKey) return cachedPrivateKey;
-  try {
-    const der = pemToBinary(pem);
-    cachedPrivateKey = await crypto.subtle.importKey(
-      'pkcs8',
-      der,
-      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-      false,
-      ['sign']
-    );
-    return cachedPrivateKey;
-  } catch (err) {
-    throw new AppError('Failed to parse service-account private key: ' + err.message, 500, 'INVALID_CREDENTIALS');
-  }
-}
-
-async function getGoogleOAuthToken(env, scopes = ['https://www.googleapis.com/auth/datastore', 'https://www.googleapis.com/auth/firebase.messaging']) {
-  const now = Date.now();
-  if (cachedAccessToken && cachedAccessToken.expiresAt > now + 60000) {
-    return cachedAccessToken.token;
-  }
-
-  if (!env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY) {
-    throw new AppError('Missing FIREBASE_CLIENT_EMAIL or FIREBASE_PRIVATE_KEY environment variables.', 500, 'CONFIGURATION_ERROR');
-  }
-
-  const nowSec = Math.floor(now / 1000);
-  const header = { alg: 'RS256', typ: 'JWT' };
-  const payload = {
-    iss: env.FIREBASE_CLIENT_EMAIL,
-    scope: scopes.join(' '),
-    aud: 'https://oauth2.googleapis.com/token',
-    exp: nowSec + 3600,
-    iat: nowSec,
-  };
-
-  const headerB64 = stringToBase64Url(JSON.stringify(header));
-  const payloadB64 = stringToBase64Url(JSON.stringify(payload));
-  const dataToSign = new TextEncoder().encode(headerB64 + '.' + payloadB64);
-
-  const privateKey = await getPrivateKey(env.FIREBASE_PRIVATE_KEY);
-  const signatureBytes = new Uint8Array(await crypto.subtle.sign({ name: 'RSASSA-PKCS1-v1_5' }, privateKey, dataToSign));
-  const signatureB64 = base64UrlEncode(signatureBytes);
-  const assertion = headerB64 + '.' + payloadB64 + '.' + signatureB64;
-
-  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }),
-  });
-
-  if (!tokenRes.ok) {
-    const errorBody = await tokenRes.text();
-    console.error('Google OAuth token error response:', errorBody);
-    throw new AppError('Failed to obtain Google OAuth access token', 500, 'OAUTH_FAILED');
-  }
-
-  const tokenData = await tokenRes.json();
-  cachedAccessToken = { token: tokenData.access_token, expiresAt: now + (tokenData.expires_in - 120) * 1000 };
-  return cachedAccessToken.token;
-}
-
-// --- Firestore REST Client ---
-function toFirestoreValue(val) {
-  if (val === null || val === undefined) return { nullValue: null };
-  if (typeof val === 'boolean') return { booleanValue: val };
-  if (typeof val === 'number') {
-    if (Number.isInteger(val)) return { integerValue: val.toString() };
-    return { doubleValue: val };
-  }
-  if (typeof val === 'string') {
-    if (/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}/.test(val)) return { timestampValue: val };
-    return { stringValue: val };
-  }
-  if (val instanceof Date) return { timestampValue: val.toISOString() };
-  if (Array.isArray(val)) return { arrayValue: { values: val.map(toFirestoreValue) } };
-  if (typeof val === 'object') {
-    const fields = {};
-    for (const [k, v] of Object.entries(val)) {
-      if (v !== undefined) fields[k] = toFirestoreValue(v);
+    // Fail closed if service account is unconfigured
+    if (!env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY) {
+        const isTestEnv = env.ENVIRONMENT === 'test' ||
+            env.SKIP_REVOCATION_CHECK === true ||
+            env.SKIP_REVOCATION_CHECK === 'true';
+        if (isTestEnv) {
+            return;
+        }
+        throw new UnauthorizedError('Authentication verification service misconfigured in production: missing service account credentials');
     }
-    return { mapValue: { fields } };
-  }
-  return { stringValue: String(val) };
-}
-
-function fromFirestoreValue(val) {
-  if ('stringValue' in val) return val.stringValue;
-  if ('integerValue' in val) return parseInt(val.integerValue, 10);
-  if ('doubleValue' in val) return val.doubleValue;
-  if ('booleanValue' in val) return val.booleanValue;
-  if ('timestampValue' in val) return val.timestampValue;
-  if ('nullValue' in val) return null;
-  if ('mapValue' in val) {
-    const res = {};
-    const fields = val.mapValue.fields || {};
-    for (const [k, v] of Object.entries(fields)) res[k] = fromFirestoreValue(v);
-    return res;
-  }
-  if ('arrayValue' in val) {
-    const values = val.arrayValue.values || [];
-    return values.map(fromFirestoreValue);
-  }
-  return null;
-}
-
-function toFirestoreFields(obj) {
-  const fields = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (v !== undefined) fields[k] = toFirestoreValue(v);
-  }
-  return fields;
-}
-
-function fromFirestoreDoc(doc) {
-  const res = {};
-  if (doc.name) {
-    res._id = doc.name.split('/').pop();
-    res._path = doc.name;
-  }
-  const fields = doc.fields || {};
-  for (const [k, v] of Object.entries(fields)) res[k] = fromFirestoreValue(v);
-  return res;
-}
-
-class FirestoreClient {
-  constructor(env) {
-    this.env = env;
-    this.baseUrl = 'https://firestore.googleapis.com/v1/projects/' + env.FIREBASE_PROJECT_ID + '/databases/(default)/documents';
-  }
-
-  async fetchAuth(url, init) {
-    const token = await getGoogleOAuthToken(this.env);
-    const headers = new Headers(init?.headers);
-    headers.set('Authorization', 'Bearer ' + token);
-    headers.set('Content-Type', 'application/json');
-    return fetch(url, { ...init, headers });
-  }
-
-  async checkHealth() {
-    const start = Date.now();
+    const now = Date.now();
+    const cacheKey = `${env.FIREBASE_PROJECT_ID || 'default'}:${uid}`;
+    const cached = revocationCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+        if (cached.disabled) {
+            throw new UnauthorizedError('Account has been disabled. Please contact support.');
+        }
+        if (cached.validSince && authTime && authTime < cached.validSince) {
+            throw new UnauthorizedError('User session has been revoked. Please sign in again.');
+        }
+        return;
+    }
     try {
-      if (
-        this.env.SKIP_REVOCATION_CHECK === 'true' ||
-        this.env.ENVIRONMENT === 'test' ||
-        this.env.FIREBASE_PROJECT_ID === 'test-project-id' ||
-        (typeof process !== 'undefined' && process.env?.NODE_ENV === 'test')
-      ) {
-        return { healthy: true, latencyMs: 0 };
-      }
-      const url = this.baseUrl + '/institutes?pageSize=1';
-      const res = await this.fetchAuth(url);
-      const latencyMs = Date.now() - start;
-      if (res.ok) return { healthy: true, latencyMs };
-      return { healthy: false, latencyMs, error: 'Firestore status ' + res.status };
-    } catch (e) {
-      return { healthy: false, latencyMs: Date.now() - start, error: e?.message || String(e) };
-    }
-  }
-
-  async getDocument(path) {
-    const url = this.baseUrl + '/' + path;
-    const res = await this.fetchAuth(url);
-    if (res.status === 404) return null;
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new AppError('Firestore getDoc error (' + res.status + '): ' + errText, res.status, 'FIRESTORE_ERROR');
-    }
-    const doc = await res.json();
-    return fromFirestoreDoc(doc);
-  }
-
-  async setDocument(path, data, merge = true) {
-    const fields = toFirestoreFields(data);
-    const queryParams = new URLSearchParams();
-    if (merge) {
-      for (const key of Object.keys(data)) queryParams.append('updateMask.fieldPaths', key);
-    }
-    const queryString = queryParams.toString() ? '?' + queryParams.toString() : '';
-    const url = this.baseUrl + '/' + path + queryString;
-
-    const res = await this.fetchAuth(url, { method: 'PATCH', body: JSON.stringify({ fields }) });
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new AppError('Firestore setDoc error (' + res.status + '): ' + errText, res.status, 'FIRESTORE_ERROR');
-    }
-    const result = await res.json();
-    return fromFirestoreDoc(result);
-  }
-
-  async createDocument(parentPath, collectionId, data, documentId) {
-    const fields = toFirestoreFields(data);
-    const queryParams = new URLSearchParams();
-    if (documentId) queryParams.set('documentId', documentId);
-    const queryString = queryParams.toString() ? '?' + queryParams.toString() : '';
-    const parentUrl = parentPath ? this.baseUrl + '/' + parentPath + '/' + collectionId + queryString : this.baseUrl + '/' + collectionId + queryString;
-
-    const res = await this.fetchAuth(parentUrl, { method: 'POST', body: JSON.stringify({ fields }) });
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new AppError('Firestore createDoc error (' + res.status + '): ' + errText, res.status, 'FIRESTORE_ERROR');
-    }
-    const result = await res.json();
-    return fromFirestoreDoc(result);
-  }
-
-  async runQuery(collectionId, filters, limit = 100) {
-    const url = 'https://firestore.googleapis.com/v1/projects/' + this.env.FIREBASE_PROJECT_ID + '/databases/(default)/documents:runQuery';
-    const structuredQuery = { from: [{ collectionId }], limit };
-
-    if (filters && filters.length > 0) {
-      if (filters.length === 1) {
-        structuredQuery.where = {
-          fieldFilter: { field: { fieldPath: filters[0].field }, op: filters[0].op, value: toFirestoreValue(filters[0].value) }
-        };
-      } else {
-        structuredQuery.where = {
-          compositeFilter: {
-            op: 'AND',
-            filters: filters.map((f) => ({ fieldFilter: { field: { fieldPath: f.field }, op: f.op, value: toFirestoreValue(f.value) } }))
-          }
-        };
-      }
-    }
-
-    const res = await this.fetchAuth(url, { method: 'POST', body: JSON.stringify({ structuredQuery }) });
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new AppError('Firestore runQuery error (' + res.status + '): ' + errText, res.status, 'FIRESTORE_ERROR');
-    }
-    const items = await res.json();
-    const results = [];
-    for (const item of items) {
-      if (item.document) results.push(fromFirestoreDoc(item.document));
-    }
-    return results;
-  }
-
-  async commitBatchWrites(writes) {
-    const url = 'https://firestore.googleapis.com/v1/projects/' + this.env.FIREBASE_PROJECT_ID + '/databases/(default)/documents:commit';
-    const formattedWrites = writes.map((w) => {
-      if (w.update) {
-        const fullDocName = w.update.name.startsWith('projects/')
-          ? w.update.name
-          : 'projects/' + this.env.FIREBASE_PROJECT_ID + '/databases/(default)/documents/' + w.update.name;
-        const fields = toFirestoreFields(w.update.fields);
-        const updateObj = { update: { name: fullDocName, fields } };
-        if (w.update.updateMask) {
-          updateObj.updateMask = { fieldPaths: w.update.updateMask };
+        const accessToken = await getGoogleOAuthToken(env);
+        const projectId = env.FIREBASE_PROJECT_ID;
+        const lookupUrl = `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:lookup`;
+        // Query project-scoped Identity Toolkit REST API using OAuth2 service account token
+        const res = await fetch(lookupUrl, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${accessToken}`,
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ localId: [uid] }),
+        });
+        if (!res.ok) {
+            const errText = await res.text().catch(() => '');
+            console.error(`Revocation check failed for ${uid}: HTTP ${res.status} ${errText}`);
+            throw new UnauthorizedError('Authentication verification service unavailable. Please retry.');
         }
-        if (w.currentDocument) {
-          updateObj.currentDocument = w.currentDocument;
+        const data = await res.json();
+        const user = data.users?.[0];
+        if (!user) {
+            throw new UnauthorizedError('User does not exist or has been deleted');
         }
-        return updateObj;
-      }
-      if (w.delete) {
-        const fullDocName = w.delete.startsWith('projects/')
-          ? w.delete
-          : 'projects/' + this.env.FIREBASE_PROJECT_ID + '/databases/(default)/documents/' + w.delete;
-        const deleteObj = { delete: fullDocName };
-        if (w.currentDocument) {
-          deleteObj.currentDocument = w.currentDocument;
+        const disabled = user.disabled === true;
+        const validSinceSec = user.validSince ? parseInt(user.validSince, 10) : undefined;
+        revocationCache.set(cacheKey, {
+            disabled,
+            validSince: validSinceSec,
+            expiresAt: now + REVOCATION_CACHE_TTL,
+        });
+        if (disabled) {
+            throw new UnauthorizedError('Account has been disabled. Please contact support.');
         }
-        return deleteObj;
-      }
-      return {};
-    });
-
-    const res = await this.fetchAuth(url, { method: 'POST', body: JSON.stringify({ writes: formattedWrites }) });
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new AppError('Firestore commit error (' + res.status + '): ' + errText, res.status, 'FIRESTORE_ERROR');
+        if (validSinceSec && authTime && authTime < validSinceSec) {
+            throw new UnauthorizedError('User session has been revoked. Please sign in again.');
+        }
     }
-  }
+    catch (e) {
+        if (e instanceof UnauthorizedError) {
+            throw e;
+        }
+        console.error(`Revocation check error for ${uid}:`, e);
+        throw new UnauthorizedError('Authentication verification temporarily unavailable. Please retry.');
+    }
 }
-
-// --- FCM Notifications ---
-async function sendFcmNotification(env, payload) {
-  if (!payload.token || payload.token.trim().length === 0) return false;
-  try {
-    const accessToken = await getGoogleOAuthToken(env);
-    const url = 'https://fcm.googleapis.com/v1/projects/' + env.FIREBASE_PROJECT_ID + '/messages:send';
-    const message = {
-      message: {
-        token: payload.token,
-        notification: { title: payload.title, body: payload.body },
-        data: payload.data || {},
-        android: { priority: 'high', notification: { channel_id: 'subscription_alerts', sound: 'default' } },
-      },
-    };
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/json' },
-      body: JSON.stringify(message),
-    });
-    return res.ok;
-  } catch (err) {
-    console.error('FCM send exception:', err);
-    return false;
-  }
-}
-
-// --- Admin Verification ---
-async function verifyAdminUser(uid, env, firestore) {
-  if (!uid) throw new ForbiddenError('Unauthorized: Missing user UID');
-  if (env.ADMIN_BOOTSTRAP_UID && env.ADMIN_BOOTSTRAP_UID.trim() === uid.trim()) return true;
-
-  const adminDoc = await firestore.getDocument('admin_users/' + uid);
-  if (adminDoc && adminDoc.active === true && adminDoc.role === 'admin') return true;
-
-  throw new ForbiddenError('Administrator permissions required for this operation');
-}
-
-// --- Subscription Domain Services ---
-class SubscriptionService {
-  constructor(firestore) {
-    this.firestore = firestore;
-  }
-
-  async getSubscriptionStatus(instituteId) {
-    const institute = await this.firestore.getDocument('institutes/' + instituteId);
-    if (!institute) throw new NotFoundError('Institute with ID ' + instituteId + ' not found');
-
-    const trialUsed = institute.trialUsed === true;
-    let status = institute.subscriptionStatus || 'expired';
-    let planId = institute.planTier || 'core99';
-    let startAt = null;
-    let endAt = null;
-    let licenseKey = institute.licenseKey || null;
-
-    if (institute.activeSubscriptionId) {
-      const sub = await this.firestore.getDocument('subscriptions/' + institute.activeSubscriptionId);
-      if (sub) {
-        planId = sub.planId || planId;
-        status = sub.status || status;
-        startAt = sub.startAt || null;
-        endAt = sub.endAt || null;
-        licenseKey = sub.licenseKey || licenseKey;
-      }
-    } else if (status === 'trial' || (!trialUsed && !institute.subscriptionStatus)) {
-      startAt = institute.trialStartedAt || null;
-      endAt = institute.trialEndsAt || null;
-      planId = 'smart199';
+async function verifyFirebaseIdToken(token, expectedProjectId, env // Optional env for revocation check
+) {
+    if (!token || typeof token !== 'string') {
+        throw new UnauthorizedError('Missing or empty authorization token');
     }
-
-    let remaining = 0;
-    let isValid = false;
-    if (endAt) {
-      const expiryDate = new Date(endAt);
-      remaining = remainingDays(expiryDate);
-      if (isPast(expiryDate)) {
-        if (status === 'trial' || status === 'active') {
-          status = 'expired';
-          await this.firestore.setDocument('institutes/' + instituteId, { subscriptionStatus: 'expired', updatedAt: nowIso() });
-          await this.firestore.setDocument('institutes/' + instituteId + '/license/current', { status: 'expired', updatedAt: nowIso() });
-          if (institute.activeSubscriptionId) {
-            await this.firestore.setDocument('subscriptions/' + institute.activeSubscriptionId, { status: 'expired', updatedAt: nowIso() });
-          }
-        }
-        isValid = false;
-        remaining = 0;
-      } else if (status === 'trial' || status === 'active') {
-        isValid = true;
-      }
-    } else {
-      if (status !== 'revoked') status = 'expired';
-      isValid = false;
-      remaining = 0;
+    const parts = token.split('.');
+    if (parts.length !== 3) {
+        throw new UnauthorizedError('Malformed JWT structure');
     }
-
-    if (status === 'revoked') {
-      isValid = false;
-      remaining = 0;
+    const [headerB64, payloadB64, signatureB64] = parts;
+    let header;
+    let payload;
+    try {
+        header = parseJwtSection(headerB64);
+        payload = parseJwtSection(payloadB64);
     }
-
-    const matchedPlan = SUBSCRIPTION_PLANS.find((p) => p.id === planId) || SUBSCRIPTION_PLANS[0];
-    const planName = status === 'trial' ? '7-Day Free Trial (Smart)' : matchedPlan.name;
-
+    catch {
+        throw new UnauthorizedError('Failed to parse JWT header or payload');
+    }
+    if (header.alg !== 'RS256' || !header.kid) {
+        throw new UnauthorizedError('Invalid JWT header algorithm or missing key ID');
+    }
+    // Audience & Issuer validation
+    const expectedIssuer = `https://securetoken.google.com/${expectedProjectId}`;
+    if (payload.iss !== expectedIssuer) {
+        throw new UnauthorizedError(`Invalid token issuer: expected ${expectedIssuer}`);
+    }
+    if (payload.aud !== expectedProjectId) {
+        throw new UnauthorizedError(`Invalid token audience: expected ${expectedProjectId}`);
+    }
+    if (!payload.sub || typeof payload.sub !== 'string') {
+        throw new UnauthorizedError('Invalid token subject (missing UID)');
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    const exp = Number(payload.exp);
+    const iat = Number(payload.iat);
+    if (isNaN(exp) || exp < nowSec) {
+        throw new UnauthorizedError('Firebase ID token has expired');
+    }
+    // 5 minutes clock skew tolerance
+    if (isNaN(iat) || iat > nowSec + 300) {
+        throw new UnauthorizedError('Token issued in the future');
+    }
+    // Fetch matching Google JWK key
+    const jwks = await getGoogleJwks();
+    const matchingJwk = jwks.find((k) => k.kid === header.kid);
+    if (!matchingJwk) {
+        throw new UnauthorizedError('No matching public key found for token key ID');
+    }
+    const cryptoKey = await getCryptoKey(matchingJwk);
+    const dataToVerify = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+    const signatureBytes = base64UrlDecode(signatureB64);
+    const isValid = await crypto.subtle.verify({ name: 'RSASSA-PKCS1-v1_5' }, cryptoKey, signatureBytes, dataToVerify);
+    if (!isValid) {
+        throw new UnauthorizedError('Cryptographic signature verification failed');
+    }
+    // Check token revocation / account disabled (if env provided)
+    if (env) {
+        const uid = payload.sub;
+        const authTime = Number(payload.auth_time || iat);
+        await checkUserRevocation(env, uid, authTime);
+    }
     return {
-      instituteId,
-      instituteName: institute.name || 'RyuBreed Institute',
-      planId,
-      planName,
-      status,
-      isTrial: status === 'trial',
-      isValid,
-      startAt,
-      endAt,
-      remainingDays: remaining,
-      trialEligible: !trialUsed,
-      trialUsed,
-      licenseKey,
-      features: matchedPlan.features,
-      serverTimestamp: Date.now(),
+        ...payload,
+        uid: payload.sub,
+        email: payload.email,
+        name: payload.name,
+        iss: payload.iss,
+        aud: payload.aud,
+        sub: payload.sub,
+        iat,
+        exp,
+        auth_time: Number(payload.auth_time || iat),
     };
-  }
 }
 
+// === src/auth/admin-auth.ts ===
+async function verifyAdminUser(uid, env, firestore) {
+    if (!uid) {
+        throw new ForbiddenError('Unauthorized: Missing user UID');
+    }
+    // 1. Check designated Admin ID from environment secret
+    const configuredAdminIds = [
+        env.ADMIN_ID,
+        env.ADMIN_UID,
+        env.ADMIN_BOOTSTRAP_UID,
+    ].filter(Boolean).map((id) => id.trim());
+    if (configuredAdminIds.includes(uid.trim())) {
+        return true;
+    }
+    // 2. Query admin_users/{uid} in Firestore
+    const adminDoc = await firestore.getDocument(`admin_users/${uid}`);
+    if (adminDoc && adminDoc.active === true && adminDoc.role === 'admin') {
+        return true;
+    }
+    throw new ForbiddenError('Administrator permissions required for this operation');
+}
+
+// === src/subscription/plans.ts ===
+/**
+ * Resolves subscription plans authoritatively from Firestore `system_config/plans`,
+ * falling back to compile-time defaults when unconfigured or offline.
+ */
+async function resolveDynamicPlans(firestore) {
+    if (firestore) {
+        try {
+            const doc = await firestore.getDocument('system_config/plans');
+            if (doc && Array.isArray(doc.plans) && doc.plans.length > 0) {
+                return doc.plans;
+            }
+        }
+        catch {
+            // Fallback to static plans on read failure
+        }
+    }
+    return SUBSCRIPTION_PLANS;
+}
+function matchPlanById(plans, rawPlanId) {
+    const normalized = (rawPlanId || '').trim().toLowerCase();
+    const canonicalId = normalized === 'smart299' || normalized === 'smart'
+        ? 'smart199'
+        : (normalized === 'core' ? 'core99' : normalized);
+    return (plans.find((p) => p.id.toLowerCase() === canonicalId) ||
+        SUBSCRIPTION_PLANS.find((p) => p.id.toLowerCase() === canonicalId) ||
+        plans[0] ||
+        SUBSCRIPTION_PLANS[0]);
+}
+
+// === src/subscription/subscription-service.ts ===
+class SubscriptionService {
+    firestore;
+    constructor(firestore) {
+        this.firestore = firestore;
+    }
+    async getSubscriptionStatus(instituteId) {
+        const institute = await this.firestore.getDocument(`institutes/${instituteId}`);
+        if (!institute) {
+            throw new NotFoundError(`Institute with ID ${instituteId} not found`);
+        }
+        const trialUsed = institute.trialUsed === true;
+        let status = (institute.subscriptionStatus || 'expired');
+        let planId = institute.planTier || 'core99';
+        let startAt = null;
+        let endAt = null;
+        let licenseKey = institute.licenseKey || null;
+        // Check if active subscription record exists
+        if (institute.activeSubscriptionId) {
+            const sub = await this.firestore.getDocument(`subscriptions/${institute.activeSubscriptionId}`);
+            if (sub) {
+                planId = sub.planId || planId;
+                status = sub.status || status;
+                startAt = sub.startAt || null;
+                endAt = sub.endAt || null;
+                licenseKey = sub.licenseKey || licenseKey;
+            }
+        }
+        else if (status === 'trial' || (!trialUsed && !institute.subscriptionStatus)) {
+            startAt = institute.trialStartedAt || null;
+            endAt = institute.trialEndsAt || null;
+            planId = 'smart199'; // Trials grant full Smart Plan experience
+        }
+        // Authoritative server-side expiration validation
+        const now = new Date();
+        let remaining = 0;
+        let isValid = false;
+        if (endAt) {
+            const expiryDate = new Date(endAt);
+            remaining = remainingDays(expiryDate);
+            if (isPast(expiryDate)) {
+                if (status === 'trial' || status === 'active') {
+                    status = 'expired';
+                    // Immediately mark expired in Firestore to synchronize stale active records
+                    await this.firestore.setDocument(`institutes/${instituteId}`, {
+                        subscriptionStatus: 'expired',
+                        updatedAt: nowIso(),
+                    });
+                    await this.firestore.setDocument(`institutes/${instituteId}/license/current`, {
+                        status: 'expired',
+                        updatedAt: nowIso(),
+                    });
+                    if (institute.activeSubscriptionId) {
+                        await this.firestore.setDocument(`subscriptions/${institute.activeSubscriptionId}`, {
+                            status: 'expired',
+                            updatedAt: nowIso(),
+                        });
+                    }
+                }
+                isValid = false;
+                remaining = 0;
+            }
+            else if (status === 'trial' || status === 'active') {
+                isValid = true;
+            }
+        }
+        else {
+            if (status !== 'revoked') {
+                status = 'expired';
+            }
+            isValid = false;
+            remaining = 0;
+        }
+        if (status === 'revoked') {
+            isValid = false;
+            remaining = 0;
+        }
+        const plans = await resolveDynamicPlans(this.firestore);
+        const matchedPlan = matchPlanById(plans, planId);
+        const planName = status === 'trial'
+            ? `7-Day Free Trial (${matchedPlan.name})`
+            : matchedPlan.name;
+        return {
+            instituteId,
+            instituteName: institute.name || 'RyuBreed Institute',
+            planId: matchedPlan.id,
+            planName,
+            planPriceINR: matchedPlan.priceINR,
+            annualPriceINR: matchedPlan.annualPriceINR || matchedPlan.priceINR * 12,
+            status,
+            isTrial: status === 'trial',
+            isValid,
+            startAt,
+            endAt,
+            validUntil: endAt,
+            remainingDays: remaining,
+            trialEligible: !trialUsed,
+            trialUsed,
+            licenseKey,
+            features: matchedPlan.features || [],
+            serverTimestamp: Date.now(),
+        };
+    }
+}
+
+// === src/subscription/trial-service.ts ===
 class TrialService {
-  constructor(firestore) {
-    this.firestore = firestore;
-  }
-
-  async startAutomaticTrial(instituteId, userUid) {
-    const institute = await this.firestore.getDocument('institutes/' + instituteId);
-    if (!institute) throw new NotFoundError('Institute ' + instituteId + ' not found');
-
-    const ownerUid = institute.ownerUid || institute.id;
-    if (ownerUid && ownerUid !== userUid && instituteId !== userUid) {
-      throw new ForbiddenError('You are not authorized to activate a trial for this institute');
+    firestore;
+    constructor(firestore) {
+        this.firestore = firestore;
     }
-    if (institute.subscriptionStatus === 'active') {
-      throw new ConflictError('Institute already has an active paid subscription');
-    }
-
-    if (institute.trialUsed === true) {
-      if (institute.trialEndsAt && new Date(institute.trialEndsAt).getTime() > Date.now()) {
+    async startAutomaticTrial(instituteId, userUid) {
+        const institute = await this.firestore.getDocument(`institutes/${instituteId}`);
+        if (!institute) {
+            throw new NotFoundError(`Institute ${instituteId} not found`);
+        }
+        // Authorization: User must be institute owner or matching UID
+        const ownerUid = institute.ownerUid || institute.id;
+        if (ownerUid && ownerUid !== userUid && instituteId !== userUid) {
+            throw new ForbiddenError('You are not authorized to activate a trial for this institute');
+        }
+        if (institute.subscriptionStatus === 'active') {
+            throw new ConflictError('Institute already has an active paid subscription');
+        }
+        // Fast check: if institute record already marks trialUsed
+        if (institute.trialUsed === true) {
+            if (institute.trialEndsAt && new Date(institute.trialEndsAt).getTime() > Date.now()) {
+                return {
+                    success: true,
+                    instituteId,
+                    trialEndsAt: institute.trialEndsAt,
+                    durationDays: DEFAULT_TRIAL_DAYS,
+                    licenseKey: institute.licenseKey || `LIC-TRIAL-${instituteId.substring(0, 8).toUpperCase()}`,
+                    status: 'trial',
+                    isExisting: true,
+                };
+            }
+            throw new ConflictError('Trial has already been consumed for this institute');
+        }
+        // Check deterministic trial document
+        const existingTrialDoc = await this.firestore.getDocument(`subscription_trials/${instituteId}`);
+        if (existingTrialDoc) {
+            if (existingTrialDoc.endAt && new Date(existingTrialDoc.endAt).getTime() > Date.now()) {
+                return {
+                    success: true,
+                    instituteId,
+                    trialEndsAt: existingTrialDoc.endAt,
+                    durationDays: DEFAULT_TRIAL_DAYS,
+                    licenseKey: existingTrialDoc.licenseKey || institute.licenseKey || `LIC-TRIAL-${instituteId.substring(0, 8).toUpperCase()}`,
+                    status: 'trial',
+                    isExisting: true,
+                };
+            }
+            throw new ConflictError('Trial has already been consumed for this institute');
+        }
+        const startAt = nowUtc();
+        const endAt = addDays(startAt, DEFAULT_TRIAL_DAYS);
+        const licenseKey = `LIC-TRIAL-${instituteId.substring(0, 8).toUpperCase()}-${Date.now().toString().slice(-4)}`;
+        try {
+            // Concurrency-safe atomic commit with existence precondition on subscription_trials/${instituteId}
+            await this.firestore.commitBatchWrites([
+                {
+                    currentDocument: { exists: false },
+                    update: {
+                        name: `subscription_trials/${instituteId}`,
+                        fields: {
+                            trialId: `trial_${instituteId}`,
+                            instituteId,
+                            durationDays: DEFAULT_TRIAL_DAYS,
+                            startAt: startAt.toISOString(),
+                            endAt: endAt.toISOString(),
+                            licenseKey,
+                            grantedBy: 'system_automatic',
+                            reason: 'Initial 7-day institute registration trial',
+                            createdAt: nowIso(),
+                        },
+                    },
+                },
+                {
+                    update: {
+                        name: `institutes/${instituteId}`,
+                        fields: {
+                            trialUsed: true,
+                            trialStartedAt: startAt.toISOString(),
+                            trialEndsAt: endAt.toISOString(),
+                            subscriptionStatus: 'trial',
+                            planTier: 'smart199',
+                            licenseKey,
+                            updatedAt: nowIso(),
+                        },
+                        updateMask: [
+                            'trialUsed',
+                            'trialStartedAt',
+                            'trialEndsAt',
+                            'subscriptionStatus',
+                            'planTier',
+                            'licenseKey',
+                            'updatedAt',
+                        ],
+                    },
+                },
+                {
+                    update: {
+                        name: `institutes/${instituteId}/license/current`,
+                        fields: {
+                            licenseKey,
+                            planId: 'smart199',
+                            status: 'active',
+                            isTrial: true,
+                            activatedAt: startAt.toISOString(),
+                            validUntil: endAt.toISOString(),
+                            updatedAt: nowIso(),
+                        },
+                        updateMask: [
+                            'licenseKey',
+                            'planId',
+                            'status',
+                            'isTrial',
+                            'activatedAt',
+                            'validUntil',
+                            'updatedAt',
+                        ],
+                    },
+                },
+                {
+                    update: {
+                        name: `subscription_audit_logs/log_${Date.now()}`,
+                        fields: {
+                            action: 'TRIAL_STARTED_AUTOMATIC',
+                            instituteId,
+                            performedBy: userUid,
+                            oldValue: institute.subscriptionStatus || 'none',
+                            newValue: 'trial',
+                            reason: '7-day automated trial activation',
+                            timestamp: nowIso(),
+                        },
+                    },
+                },
+            ]);
+        }
+        catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            if (errMsg.includes('already exists') ||
+                errMsg.includes('ALREADY_EXISTS') ||
+                errMsg.includes('FAILED_PRECONDITION')) {
+                // A concurrent request won the race. Re-fetch and return the valid trial state or reject
+                const createdTrial = await this.firestore.getDocument(`subscription_trials/${instituteId}`);
+                if (createdTrial?.endAt && new Date(createdTrial.endAt).getTime() > Date.now()) {
+                    return {
+                        success: true,
+                        instituteId,
+                        trialEndsAt: createdTrial.endAt,
+                        durationDays: DEFAULT_TRIAL_DAYS,
+                        licenseKey: createdTrial.licenseKey || licenseKey,
+                        status: 'trial',
+                        isExisting: true,
+                    };
+                }
+                throw new ConflictError('Trial has already been consumed for this institute');
+            }
+            throw err;
+        }
         return {
-          success: true,
-          instituteId,
-          trialEndsAt: institute.trialEndsAt,
-          durationDays: DEFAULT_TRIAL_DAYS,
-          licenseKey: institute.licenseKey || ('LIC-TRIAL-' + instituteId.substring(0, 8).toUpperCase()),
-          status: 'trial',
-          isExisting: true,
-        };
-      }
-      throw new ConflictError('Trial has already been consumed for this institute');
-    }
-
-    const existingTrialDoc = await this.firestore.getDocument('subscription_trials/' + instituteId);
-    if (existingTrialDoc) {
-      if (existingTrialDoc.endAt && new Date(existingTrialDoc.endAt).getTime() > Date.now()) {
-        return {
-          success: true,
-          instituteId,
-          trialEndsAt: existingTrialDoc.endAt,
-          durationDays: DEFAULT_TRIAL_DAYS,
-          licenseKey: existingTrialDoc.licenseKey || institute.licenseKey || ('LIC-TRIAL-' + instituteId.substring(0, 8).toUpperCase()),
-          status: 'trial',
-          isExisting: true,
-        };
-      }
-      throw new ConflictError('Trial has already been consumed for this institute');
-    }
-
-    const startAt = nowUtc();
-    const endAt = addDays(startAt, DEFAULT_TRIAL_DAYS);
-    const licenseKey = 'LIC-TRIAL-' + instituteId.substring(0, 8).toUpperCase() + '-' + Date.now().toString().slice(-4);
-
-    try {
-      await this.firestore.commitBatchWrites([
-        {
-          currentDocument: { exists: false },
-          update: {
-            name: 'subscription_trials/' + instituteId,
-            fields: {
-              trialId: 'trial_' + instituteId,
-              instituteId,
-              durationDays: DEFAULT_TRIAL_DAYS,
-              startAt: startAt.toISOString(),
-              endAt: endAt.toISOString(),
-              licenseKey,
-              grantedBy: 'system_automatic',
-              reason: 'Initial 7-day institute registration trial',
-              createdAt: nowIso(),
-            },
-          },
-        },
-        {
-          update: {
-            name: 'institutes/' + instituteId,
-            fields: {
-              trialUsed: true,
-              trialStartedAt: startAt.toISOString(),
-              trialEndsAt: endAt.toISOString(),
-              subscriptionStatus: 'trial',
-              planTier: 'smart199',
-              licenseKey,
-              updatedAt: nowIso(),
-            },
-            updateMask: ['trialUsed', 'trialStartedAt', 'trialEndsAt', 'subscriptionStatus', 'planTier', 'licenseKey', 'updatedAt'],
-          },
-        },
-        {
-          update: {
-            name: 'institutes/' + instituteId + '/license/current',
-            fields: {
-              licenseKey,
-              planId: 'smart199',
-              status: 'active',
-              isTrial: true,
-              activatedAt: startAt.toISOString(),
-              validUntil: endAt.toISOString(),
-              updatedAt: nowIso(),
-            },
-            updateMask: ['licenseKey', 'planId', 'status', 'isTrial', 'activatedAt', 'validUntil', 'updatedAt'],
-          },
-        },
-        {
-          update: {
-            name: 'subscription_audit_logs/trial_' + instituteId + '_' + startAt.getTime(),
-            fields: {
-              action: 'TRIAL_STARTED_AUTOMATIC',
-              instituteId,
-              performedBy: userUid,
-              oldValue: institute.subscriptionStatus || 'none',
-              newValue: 'trial',
-              reason: '7-day automated trial activation',
-              timestamp: nowIso(),
-            },
-          },
-        },
-      ]);
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      if (errMsg.includes('already exists') || errMsg.includes('ALREADY_EXISTS') || errMsg.includes('FAILED_PRECONDITION')) {
-        const createdTrial = await this.firestore.getDocument('subscription_trials/' + instituteId);
-        if (createdTrial?.endAt && new Date(createdTrial.endAt).getTime() > Date.now()) {
-          return {
             success: true,
             instituteId,
-            trialEndsAt: createdTrial.endAt,
+            trialEndsAt: endAt.toISOString(),
             durationDays: DEFAULT_TRIAL_DAYS,
-            licenseKey: createdTrial.licenseKey || licenseKey,
+            licenseKey,
             status: 'trial',
-            isExisting: true,
-          };
+        };
+    }
+    async grantAdminTrial(instituteId, durationDays, reason, adminUid) {
+        if (durationDays <= 0 || durationDays > 365) {
+            throw new AppError('Trial duration must be between 1 and 365 days', 400);
         }
-        throw new ConflictError('Trial has already been consumed for this institute');
-      }
-      throw err;
-    }
-
-    return { success: true, instituteId, trialEndsAt: endAt.toISOString(), durationDays: DEFAULT_TRIAL_DAYS, licenseKey, status: 'trial' };
-  }
-
-  async grantAdminTrial(instituteId, durationDays, reason, adminUid) {
-    if (durationDays <= 0 || durationDays > 365) throw new AppError('Trial duration must be between 1 and 365 days', 400);
-    const institute = await this.firestore.getDocument('institutes/' + instituteId);
-    if (!institute) throw new NotFoundError('Institute ' + instituteId + ' not found');
-
-    const startAt = nowUtc();
-    const endAt = addDays(startAt, durationDays);
-    const trialId = 'admin_trial_' + instituteId + '_' + Date.now();
-    const licenseKey = 'LIC-ADMIN-' + instituteId.substring(0, 8).toUpperCase() + '-' + Date.now().toString().slice(-4);
-
-    await this.firestore.commitBatchWrites([
-      {
-        update: {
-          name: 'subscription_trials/' + trialId,
-          fields: {
-            trialId, instituteId, durationDays, startAt: startAt.toISOString(), endAt: endAt.toISOString(),
-            grantedBy: adminUid, reason: reason || 'Admin trial grant', createdAt: nowIso()
-          }
+        const institute = await this.firestore.getDocument(`institutes/${instituteId}`);
+        if (!institute) {
+            throw new NotFoundError(`Institute ${instituteId} not found`);
         }
-      },
-      {
-        update: {
-          name: 'institutes/' + instituteId,
-          fields: {
-            trialStartedAt: startAt.toISOString(), trialEndsAt: endAt.toISOString(),
-            subscriptionStatus: 'trial', planTier: 'smart199', licenseKey, updatedAt: nowIso()
-          },
-          updateMask: ['trialStartedAt', 'trialEndsAt', 'subscriptionStatus', 'planTier', 'licenseKey', 'updatedAt']
-        }
-      },
-      {
-        update: {
-          name: 'institutes/' + instituteId + '/license/current',
-          fields: {
-            licenseKey, planId: 'smart199', status: 'active', isTrial: true,
-            activatedAt: startAt.toISOString(), validUntil: endAt.toISOString(), updatedAt: nowIso()
-          },
-          updateMask: ['licenseKey', 'planId', 'status', 'isTrial', 'activatedAt', 'validUntil', 'updatedAt']
-        }
-      },
-      {
-        update: {
-          name: 'subscription_audit_logs/log_' + Date.now(),
-          fields: {
-            action: 'ADMIN_TRIAL_GRANTED', instituteId, performedBy: adminUid,
-            oldValue: institute.subscriptionStatus || 'unknown', newValue: 'trial_' + durationDays + 'd',
-            reason: reason || 'Administrative trial grant', timestamp: nowIso()
-          }
-        }
-      }
-    ]);
-
-    return { success: true, instituteId, trialEndsAt: endAt.toISOString(), durationDays, licenseKey, status: 'trial' };
-  }
-
-  async revokeSubscription(instituteId, reason, adminUid) {
-    const institute = await this.firestore.getDocument('institutes/' + instituteId);
-    if (!institute) throw new NotFoundError('Institute ' + instituteId + ' not found');
-
-    await this.firestore.commitBatchWrites([
-      {
-        update: {
-          name: 'institutes/' + instituteId,
-          fields: { subscriptionStatus: 'revoked', updatedAt: nowIso() },
-          updateMask: ['subscriptionStatus', 'updatedAt']
-        }
-      },
-      {
-        update: {
-          name: 'institutes/' + instituteId + '/license/current',
-          fields: { status: 'revoked', validUntil: nowIso(), updatedAt: nowIso() },
-          updateMask: ['status', 'validUntil', 'updatedAt']
-        }
-      },
-      {
-        update: {
-          name: 'subscription_audit_logs/log_' + Date.now(),
-          fields: {
-            action: 'ADMIN_SUBSCRIPTION_REVOKED', instituteId, performedBy: adminUid,
-            oldValue: institute.subscriptionStatus || 'unknown', newValue: 'revoked',
-            reason: reason || 'Administrative revocation', timestamp: nowIso()
-          }
-        }
-      }
-    ]);
-
-    return { success: true, instituteId, status: 'revoked', message: 'Subscription or trial successfully revoked' };
-  }
-}
-
-function hexToBytes(hex) {
-  if (!hex || typeof hex !== 'string') return null;
-  const trimmed = hex.trim();
-  if (trimmed.length !== 64) {
-    return null;
-  }
-  const bytes = new Uint8Array(32);
-  for (let i = 0; i < 64; i += 2) {
-    const byte = parseInt(trimmed.slice(i, i + 2), 16);
-    if (Number.isNaN(byte)) {
-      return null;
-    }
-    bytes[i / 2] = byte;
-  }
-  return bytes;
-}
-
-function timingSafeEqualBytes(a, b) {
-  if (!a || !b || a.byteLength !== b.byteLength) {
-    return false;
-  }
-  let diff = 0;
-  for (let i = 0; i < a.byteLength; i++) {
-    diff |= a[i] ^ b[i];
-  }
-  return diff === 0;
-}
-
-function verifySignatureConstantTime(expectedBuffer, receivedHex) {
-  const receivedBytes = hexToBytes(receivedHex);
-  if (!receivedBytes) {
-    return false;
-  }
-  const expectedBytes = new Uint8Array(expectedBuffer);
-  return timingSafeEqualBytes(expectedBytes, receivedBytes);
-}
-
-class PaymentService {
-  constructor(env, firestore) {
-    this.env = env;
-    this.firestore = firestore;
-  }
-
-  isConfigured() {
-    return Boolean(
-      this.env.RAZORPAY_KEY_ID &&
-      this.env.RAZORPAY_KEY_SECRET &&
-      this.env.RAZORPAY_KEY_ID.trim().length > 0 &&
-      this.env.RAZORPAY_KEY_SECRET.trim().length > 0
-    );
-  }
-
-  async getActivePlans() {
-    try {
-      const doc = await this.firestore.getDocument('system_config/plans');
-      if (doc && Array.isArray(doc.plans) && doc.plans.length > 0) {
-        return doc.plans;
-      }
-    } catch {}
-    return SUBSCRIPTION_PLANS;
-  }
-
-  async createOrder(instituteId, planId, userUid, isAnnual = false) {
-    const plans = await this.getActivePlans();
-    const plan = plans.find((p) => p.id === planId) || SUBSCRIPTION_PLANS.find((p) => p.id === planId);
-    if (!plan) throw new AppError('Invalid plan ID: ' + planId, 400);
-
-    const effectivePriceINR = isAnnual ? (plan.annualPriceINR || plan.priceINR * 12) : plan.priceINR;
-
-    if (!this.isConfigured()) {
-      return {
-        success: false,
-        configured: false,
-        code: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
-        message: 'Razorpay payment gateway credentials (RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET) are not configured on the backend. Subscriptions cannot be purchased yet. Please use the 7-day trial or contact institute administration.',
-        planId: plan.id,
-        amountINR: effectivePriceINR,
-        isAnnual: Boolean(isAnnual),
-      };
-    }
-
-    const amountInPaise = effectivePriceINR * 100;
-    const authHeader = btoa(this.env.RAZORPAY_KEY_ID + ':' + this.env.RAZORPAY_KEY_SECRET);
-
-    const res = await fetch('https://api.razorpay.com/v1/orders', {
-      method: 'POST',
-      headers: { Authorization: 'Basic ' + authHeader, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        amount: amountInPaise,
-        currency: 'INR',
-        receipt: 'rcpt_' + instituteId.substring(0, 8) + '_' + Date.now(),
-        notes: { instituteId, planId: plan.id, isAnnual: String(Boolean(isAnnual)), requestedBy: userUid },
-      }),
-    });
-
-    if (!res.ok) {
-      const err = await res.text();
-      console.error('Razorpay order creation error:', err);
-      throw new AppError('Failed to initialize payment order with gateway', 502);
-    }
-
-    const orderData = await res.json();
-    await this.firestore.setDocument('institutes/' + instituteId + '/subscription_orders/' + orderData.id, {
-      orderId: orderData.id, instituteId, planId: plan.id, amount: effectivePriceINR, isAnnual: Boolean(isAnnual), currency: 'INR', status: 'created', createdAt: nowIso(),
-    });
-
-    return {
-      success: true,
-      configured: true,
-      orderId: orderData.id,
-      keyId: this.env.RAZORPAY_KEY_ID,
-      amount: orderData.amount,
-      currency: orderData.currency,
-      planId: plan.id,
-      planName: plan.name,
-      isAnnual: Boolean(isAnnual),
-    };
-  }
-
-  async verifyPayment(params) {
-    const { instituteId, planId, paymentId, orderId, signature, userUid } = params;
-    if (!paymentId || !orderId || !signature) {
-      throw new AppError('Missing paymentId, orderId, or signature for verification', 400);
-    }
-
-    // 1. Fail safe if credentials are not configured
-    if (!this.isConfigured()) {
-      return {
-        success: false,
-        configured: false,
-        code: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
-        message: 'Payment verification is disabled: Razorpay credentials are not yet configured on the server. No fake activations are permitted.',
-      };
-    }
-
-    // 2. Validate plan ID against valid subscription plans
-    const plans = await this.getActivePlans();
-    const plan = plans.find((p) => p.id === planId) || SUBSCRIPTION_PLANS.find((p) => p.id === planId);
-    if (!plan) {
-      throw new AppError('Invalid subscription plan specified: ' + planId, 400, 'INVALID_PLAN');
-    }
-
-    // 3. Web Crypto HMAC-SHA256 verification (MUST happen BEFORE cache lookup to prevent bypass)
-    const secret = this.env.RAZORPAY_KEY_SECRET;
-    const encoder = new TextEncoder();
-    const key = await crypto.subtle.importKey(
-      'raw',
-      encoder.encode(secret),
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['sign']
-    );
-    const signatureBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(orderId + '|' + paymentId));
-    const expectedSignature = Array.from(new Uint8Array(signatureBuffer)).map((b) => b.toString(16).padStart(2, '0')).join('');
-
-    if (expectedSignature.toLowerCase() !== signature.trim().toLowerCase()) {
-      throw new AppError('Invalid payment signature verification failed', 400, 'INVALID_SIGNATURE');
-    }
-
-    // 4. Scoped Idempotency Check
-    const rawKey = params.idempotencyKey || 'pay_' + paymentId;
-    const idempotencyKey = instituteId + '_' + rawKey;
-    const cachePath = 'subscription_idempotency/' + idempotencyKey;
-    const cached = await this.firestore.getDocument(cachePath);
-
-    if (cached) {
-      if (
-        cached.paymentId !== paymentId ||
-        cached.orderId !== orderId ||
-        cached.instituteId !== instituteId ||
-        (cached.planId && cached.planId !== planId)
-      ) {
-        throw new ConflictError('Idempotency key reuse detected with mismatched payment parameters');
-      }
-      if (cached.result) {
-        return cached.result;
-      }
-    }
-
-    // 5. Look up stored order to verify plan and amount binding
-    const orderDoc = await this.firestore.getDocument('institutes/' + instituteId + '/subscription_orders/' + orderId);
-    const isAnnualOrder = Boolean(orderDoc?.isAnnual);
-    const expectedPriceINR = isAnnualOrder ? (plan.annualPriceINR || plan.priceINR * 12) : plan.priceINR;
-
-    if (orderDoc) {
-      if (orderDoc.planId && orderDoc.planId !== planId) {
-        throw new AppError('Plan mismatch: Requested plan (' + planId + ') does not match order plan (' + orderDoc.planId + ')', 400, 'PLAN_MISMATCH');
-      }
-      if (orderDoc.amount && Number(orderDoc.amount) !== expectedPriceINR) {
-        throw new AppError('Price mismatch: Plan price does not match recorded order amount', 400, 'PRICE_MISMATCH');
-      }
-    }
-
-    // 6. Concurrency-Safe Atomic Activation via Firestore Batch Write
-    const startAt = nowUtc();
-    const durationDays = isAnnualOrder ? 365 : (plan.durationDays || 30);
-    const endAt = addDays(startAt, durationDays);
-    const subscriptionId = 'sub_' + instituteId + '_' + Date.now();
-    const licenseKey = 'LIC-PAID-' + plan.id.toUpperCase() + '-' + Date.now().toString().slice(-6);
-
-    const result = {
-      success: true,
-      configured: true,
-      subscriptionId,
-      licenseKey,
-      planId: plan.id,
-      status: 'active',
-      validUntil: endAt.toISOString(),
-    };
-
-    try {
-      await this.firestore.commitBatchWrites([
-        {
-          currentDocument: { exists: false },
-          update: {
-            name: 'subscription_payments/' + paymentId,
-            fields: {
-              paymentId,
-              instituteId,
-              orderId,
-              razorpayPaymentId: paymentId,
-              planId: plan.id,
-              amount: plan.priceINR,
-              currency: 'INR',
-              status: 'captured',
-              verifiedAt: nowIso(),
-              createdAt: nowIso(),
-            },
-          },
-        },
-        {
-          update: {
-            name: 'subscriptions/' + subscriptionId,
-            fields: {
-              subscriptionId,
-              instituteId,
-              planId: plan.id,
-              planName: plan.name,
-              amount: plan.priceINR,
-              currency: 'INR',
-              status: 'active',
-              startAt: startAt.toISOString(),
-              endAt: endAt.toISOString(),
-              source: 'razorpay',
-              paymentId,
-              licenseKey,
-              createdBy: userUid,
-              createdAt: nowIso(),
-              updatedAt: nowIso(),
-            },
-          },
-        },
-        {
-          update: {
-            name: 'institutes/' + instituteId,
-            fields: {
-              subscriptionStatus: 'active',
-              activeSubscriptionId: subscriptionId,
-              planTier: plan.id,
-              licenseKey,
-              updatedAt: nowIso(),
-            },
-            updateMask: ['subscriptionStatus', 'activeSubscriptionId', 'planTier', 'licenseKey', 'updatedAt'],
-          },
-        },
-        {
-          update: {
-            name: 'institutes/' + instituteId + '/license/current',
-            fields: {
-              licenseKey,
-              planId: plan.id,
-              status: 'active',
-              isTrial: false,
-              paymentId,
-              activatedAt: startAt.toISOString(),
-              validUntil: endAt.toISOString(),
-              updatedAt: nowIso(),
-            },
-            updateMask: ['licenseKey', 'planId', 'status', 'isTrial', 'paymentId', 'activatedAt', 'validUntil', 'updatedAt'],
-          },
-        },
-        {
-          update: {
-            name: 'subscription_audit_logs/log_' + Date.now(),
-            fields: {
-              action: 'PAYMENT_VERIFIED_SUBSCRIPTION_ACTIVATED',
-              instituteId,
-              performedBy: userUid,
-              oldValue: 'pending_or_trial',
-              newValue: 'active_' + plan.id,
-              reason: 'Razorpay payment verified: ' + paymentId,
-              timestamp: nowIso(),
-            },
-          },
-        },
-        {
-          update: {
-            name: cachePath,
-            fields: {
-              result,
-              paymentId,
-              orderId,
-              instituteId,
-              planId: plan.id,
-              createdAt: nowIso(),
-            },
-          },
-        },
-      ]);
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      if (
-        errMsg.includes('already exists') ||
-        errMsg.includes('ALREADY_EXISTS') ||
-        errMsg.includes('FAILED_PRECONDITION')
-      ) {
-        throw new ConflictError('Payment ' + paymentId + ' has already been processed and activated');
-      }
-      throw err;
-    }
-
-    return result;
-  }
-
-  async processWebhook(rawBody, signatureHeader) {
-    const webhookSecret = this.env.RAZORPAY_WEBHOOK_SECRET || this.env.RAZORPAY_KEY_SECRET;
-    if (!webhookSecret) {
-      throw new AppError('Razorpay webhook secret is not configured on the server', 503);
-    }
-    if (!signatureHeader) {
-      throw new AppError('Missing X-Razorpay-Signature header', 400);
-    }
-
-    const encoder = new TextEncoder();
-    const keyData = encoder.encode(webhookSecret);
-    const key = await crypto.subtle.importKey(
-      'raw',
-      keyData,
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['sign']
-    );
-
-    const signatureBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(rawBody));
-    const expectedSignature = Array.from(new Uint8Array(signatureBuffer)).map((b) => b.toString(16).padStart(2, '0')).join('');
-
-    if (expectedSignature.toLowerCase() !== signatureHeader.trim().toLowerCase()) {
-      throw new AppError('Invalid webhook signature verification failed', 400, 'INVALID_WEBHOOK_SIGNATURE');
-    }
-
-    const event = JSON.parse(rawBody);
-
-    await this.firestore.setDocument('subscription_audit_logs/webhook_' + Date.now(), {
-      action: 'WEBHOOK_EVENT_' + event.event.toUpperCase().replace(/./g, '_'),
-      event: event.event,
-      timestamp: nowIso(),
-    });
-
-    if (event.event === 'payment.captured' || event.event === 'order.paid') {
-      const paymentEntity = event.payload?.payment?.entity;
-      const orderEntity = event.payload?.order?.entity;
-
-      const paymentId = paymentEntity?.id;
-      const orderId = paymentEntity?.order_id || orderEntity?.id;
-      const instituteId = paymentEntity?.notes?.instituteId || orderEntity?.notes?.instituteId;
-      const planId = paymentEntity?.notes?.planId || orderEntity?.notes?.planId || 'core99';
-
-      if (paymentId && orderId && instituteId) {
-        const existingPayment = await this.firestore.getDocument('subscription_payments/' + paymentId);
-        if (!existingPayment) {
-          const plan = SUBSCRIPTION_PLANS.find((p) => p.id === planId) || SUBSCRIPTION_PLANS[0];
-          const startAt = nowUtc();
-          const endAt = addDays(startAt, plan.durationDays);
-          const subscriptionId = 'sub_' + instituteId + '_' + Date.now();
-          const licenseKey = 'LIC-PAID-' + plan.id.toUpperCase() + '-' + Date.now().toString().slice(-6);
-
-          await this.firestore.commitBatchWrites([
+        const startAt = nowUtc();
+        const endAt = addDays(startAt, durationDays);
+        const trialId = `admin_trial_${instituteId}_${Date.now()}`;
+        const licenseKey = `LIC-ADMIN-${instituteId.substring(0, 8).toUpperCase()}-${Date.now().toString().slice(-4)}`;
+        await this.firestore.commitBatchWrites([
             {
-              currentDocument: { exists: false },
-              update: {
-                name: 'subscription_payments/' + paymentId,
-                fields: {
-                  paymentId,
-                  instituteId,
-                  orderId,
-                  planId: plan.id,
-                  amount: plan.priceINR,
-                  currency: 'INR',
-                  status: 'captured',
-                  source: 'webhook',
-                  verifiedAt: nowIso(),
-                  createdAt: nowIso(),
+                update: {
+                    name: `subscription_trials/${trialId}`,
+                    fields: {
+                        trialId,
+                        instituteId,
+                        durationDays,
+                        startAt: startAt.toISOString(),
+                        endAt: endAt.toISOString(),
+                        grantedBy: adminUid,
+                        reason: reason || 'Admin trial grant',
+                        createdAt: nowIso(),
+                    },
                 },
-              },
             },
             {
-              update: {
-                name: 'institutes/' + instituteId,
-                fields: {
-                  subscriptionStatus: 'active',
-                  activeSubscriptionId: subscriptionId,
-                  planTier: plan.id,
-                  licenseKey,
-                  updatedAt: nowIso(),
+                update: {
+                    name: `institutes/${instituteId}`,
+                    fields: {
+                        trialStartedAt: startAt.toISOString(),
+                        trialEndsAt: endAt.toISOString(),
+                        subscriptionStatus: 'trial',
+                        activeSubscriptionId: null,
+                        planTier: 'smart199',
+                        licenseKey,
+                        updatedAt: nowIso(),
+                    },
+                    updateMask: [
+                        'trialStartedAt',
+                        'trialEndsAt',
+                        'subscriptionStatus',
+                        'activeSubscriptionId',
+                        'planTier',
+                        'licenseKey',
+                        'updatedAt',
+                    ],
                 },
-                updateMask: ['subscriptionStatus', 'activeSubscriptionId', 'planTier', 'licenseKey', 'updatedAt'],
-              },
             },
             {
-              update: {
-                name: 'institutes/' + instituteId + '/license/current',
-                fields: {
-                  licenseKey,
-                  planId: plan.id,
-                  status: 'active',
-                  isTrial: false,
-                  paymentId,
-                  activatedAt: startAt.toISOString(),
-                  validUntil: endAt.toISOString(),
-                  updatedAt: nowIso(),
+                update: {
+                    name: `institutes/${instituteId}/license/current`,
+                    fields: {
+                        licenseKey,
+                        planId: 'smart199',
+                        status: 'active',
+                        isTrial: true,
+                        activatedAt: startAt.toISOString(),
+                        validUntil: endAt.toISOString(),
+                        updatedAt: nowIso(),
+                    },
+                    updateMask: [
+                        'licenseKey',
+                        'planId',
+                        'status',
+                        'isTrial',
+                        'activatedAt',
+                        'validUntil',
+                        'updatedAt',
+                    ],
                 },
-                updateMask: ['licenseKey', 'planId', 'status', 'isTrial', 'paymentId', 'activatedAt', 'validUntil', 'updatedAt'],
-              },
             },
-          ]);
-        }
-      }
-    }
-
-    return { success: true, event: event.event, received: true };
-  }
-}
-
-class ExpiryService {
-  constructor(env, firestore) {
-    this.env = env;
-    this.firestore = firestore;
-  }
-
-  async processDailyExpirations() {
-    let processed = 0;
-    let expired = 0;
-    let notificationsSent = 0;
-
-    const activeInstitutes = await this.firestore.runQuery('institutes', [{ field: 'subscriptionStatus', op: 'EQUAL', value: 'active' }], 100);
-    const trialInstitutes = await this.firestore.runQuery('institutes', [{ field: 'subscriptionStatus', op: 'EQUAL', value: 'trial' }], 100);
-    const candidates = [...activeInstitutes, ...trialInstitutes];
-
-    for (const inst of candidates) {
-      processed++;
-      const instituteId = inst._id || inst.id;
-      if (!instituteId) continue;
-
-      let endAt = inst.trialEndsAt || null;
-      if (inst.activeSubscriptionId) {
-        const sub = await this.firestore.getDocument('subscriptions/' + inst.activeSubscriptionId);
-        if (sub?.endAt) endAt = sub.endAt;
-      }
-      if (!endAt) continue;
-
-      const expiryDate = new Date(endAt);
-      const daysLeft = remainingDays(expiryDate);
-
-      if (isPast(expiryDate)) {
-        await this.firestore.setDocument('institutes/' + instituteId, { subscriptionStatus: 'expired', updatedAt: nowIso() });
-        await this.firestore.setDocument('institutes/' + instituteId + '/license/current', { status: 'expired', updatedAt: nowIso() });
-        expired++;
-        const sent = await this.sendNotificationIfPending(instituteId, 'expiry_0d', 'Subscription Expired', 'Your RyuBreed Academia subscription has expired. Renew to resume cloud operations.');
-        if (sent) notificationsSent++;
-        continue;
-      }
-
-      if (daysLeft <= 7 && daysLeft > 2) {
-        const sent = await this.sendNotificationIfPending(instituteId, 'reminder_7d', 'Subscription Reminder', 'Your RyuBreed Academia subscription expires in 7 days.');
-        if (sent) notificationsSent++;
-      } else if (daysLeft <= 2 && daysLeft > 1) {
-        const sent = await this.sendNotificationIfPending(instituteId, 'reminder_2d', 'Subscription Reminder', 'Your RyuBreed Academia subscription expires in 2 days.');
-        if (sent) notificationsSent++;
-      } else if (daysLeft <= 1 && daysLeft > 0) {
-        const sent = await this.sendNotificationIfPending(instituteId, 'reminder_1d', 'Subscription Expiring Tomorrow', 'Your RyuBreed Academia subscription expires tomorrow.');
-        if (sent) notificationsSent++;
-      }
-    }
-
-    return { processed, expired, notificationsSent };
-  }
-
-  async sendNotificationIfPending(instituteId, markerKey, title, body) {
-    const markerPath = 'institutes/' + instituteId + '/notification_markers/' + markerKey;
-    const existing = await this.firestore.getDocument(markerPath);
-    if (existing?.status === 'sent' || existing?.status === 'no_token' || existing?.fcmSent === true) {
-      return false;
-    }
-    if (existing?.status === 'sending' && existing?.lastAttemptAt) {
-      const elapsed = Date.now() - new Date(existing.lastAttemptAt).getTime();
-      if (elapsed < 5 * 60 * 1000) return false;
-    }
-
-    const attemptCount = (existing?.attempts || 0) + 1;
-    await this.firestore.setDocument(markerPath, {
-      markerKey,
-      status: 'sending',
-      attempts: attemptCount,
-      lastAttemptAt: nowIso(),
-      title,
-      body,
-    });
-
-    if (attemptCount === 1) {
-      await this.firestore.createDocument('institutes/' + instituteId, 'notifications', {
-        title,
-        message: body,
-        type: 'subscription',
-        createdAt: nowIso(),
-        read: false,
-      }).catch((e) => console.warn('In-app notification write notice:', e));
-    }
-
-    const deviceDoc = await this.firestore.getDocument('institutes/' + instituteId + '/settings/fcm');
-    const instDoc = await this.firestore.getDocument('institutes/' + instituteId);
-    const token = deviceDoc?.fcmToken || instDoc?.fcmToken;
-
-    if (!token || token.trim().length === 0) {
-      await this.firestore.setDocument(markerPath, {
-        markerKey,
-        status: 'no_token',
-        sentAt: nowIso(),
-        title,
-        body,
-        fcmSent: false,
-        note: 'No FCM device token registered for institute',
-      });
-      return true;
-    }
-
-    const fcmSuccess = await sendFcmNotification(this.env, {
-      token,
-      title,
-      body,
-      data: { type: 'subscription_alert', instituteId },
-    });
-
-    if (fcmSuccess) {
-      await this.firestore.setDocument(markerPath, {
-        markerKey,
-        status: 'sent',
-        sentAt: nowIso(),
-        title,
-        body,
-        fcmSent: true,
-        attempts: attemptCount,
-      });
-      return true;
-    } else {
-      await this.firestore.setDocument(markerPath, {
-        markerKey,
-        status: 'failed',
-        lastFailureAt: nowIso(),
-        title,
-        body,
-        fcmSent: false,
-        attempts: attemptCount,
-        error: 'FCM_DELIVERY_FAILED',
-      });
-      return false;
-    }
-  }
-}
-
-// --- Main HTTP & Scheduled Handlers ---
-export default {
-  async fetch(request, env, ctx) {
-    const allowedOriginsConfig = env.ALLOWED_ORIGINS || env.PUBLIC_APP_ORIGIN;
-    const cors = resolveCorsOrigin(request, allowedOriginsConfig);
-
-    if (request.method === 'OPTIONS') return handleCors(request, allowedOriginsConfig);
-
-    if (request.headers.get('Origin') && !cors.isAllowed) {
-      return new Response(JSON.stringify({ success: false, error: { code: 'FORBIDDEN', message: 'CORS origin not allowed by server policy' } }), {
-        status: 403,
-        headers: { 'Content-Type': 'application/json' }
-      });
-    }
-
-    const origin = cors.allowOriginHeader;
-
-    const url = new URL(request.url);
-    const rawPath = url.pathname;
-    const path = (rawPath.length > 1 && rawPath.endsWith('/')) ? rawPath.slice(0, -1) : rawPath;
-    const method = request.method.toUpperCase();
-
-    // 1MB Payload Size Limit Enforcement
-    const MAX_BODY_SIZE = 1024 * 1024;
-    const contentLength = request.headers.get('content-length');
-    if (contentLength && parseInt(contentLength, 10) > MAX_BODY_SIZE) {
-      return new Response(JSON.stringify({ success: false, error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request payload exceeds 1MB limit' } }), {
-        status: 413,
-        headers: { 'Content-Type': 'application/json', ...(origin ? { 'Access-Control-Allow-Origin': origin } : {}) }
-      });
-    }
-
-    try {
-      const firestore = new FirestoreClient(env);
-
-      // Public
-      if (path === '/health' && method === 'GET') {
-        const firestoreHealth = await firestore.checkHealth();
-        const isHealthy = firestoreHealth.healthy;
-        return jsonResponse({
-          success: isHealthy,
-          status: isHealthy ? 'healthy' : 'degraded',
-          service: 'ryubreed-subscription-api',
-          timestamp: nowIso(),
-          dependencies: {
-            firestore: {
-              status: isHealthy ? 'up' : 'down',
-              latencyMs: firestoreHealth.latencyMs,
-              ...(firestoreHealth.error ? { error: firestoreHealth.error } : {})
-            }
-          }
-        }, isHealthy ? 200 : 503, origin);
-      }
-      if (path === '/subscription/plans' && method === 'GET') {
-        let plans = SUBSCRIPTION_PLANS;
-        try {
-          const doc = await firestore.getDocument('system_config/plans');
-          if (doc && Array.isArray(doc.plans) && doc.plans.length > 0) plans = doc.plans;
-        } catch {}
-        return jsonResponse({ success: true, plans, trialDurationDays: 7 }, 200, origin);
-      }
-
-      // Authentication helper
-      const getAuthUser = async (clientSuppliedInstituteId) => {
-        const authHeader = request.headers.get('Authorization');
-        if (!authHeader || !authHeader.startsWith('Bearer ')) throw new UnauthorizedError('Missing or malformed Authorization header');
-        const token = authHeader.substring(7).trim();
-        const user = await verifyFirebaseIdToken(token, env.FIREBASE_PROJECT_ID, env);
-        const instituteId = user.uid;
-        if (clientSuppliedInstituteId && clientSuppliedInstituteId.trim().length > 0 && clientSuppliedInstituteId.trim() !== instituteId) {
-          throw new ForbiddenError('Forbidden: Cross-institute access denied. Institute ID does not match authenticated user');
-        }
-        return { user, instituteId };
-      };
-
-      const getAuthAdmin = async () => {
-        const apiKeyHeader = request.headers.get('X-Admin-Api-Key');
-        const authHeader = request.headers.get('Authorization');
-        if (env.ADMIN_API_KEY && env.ADMIN_API_KEY.trim().length > 0) {
-          if (apiKeyHeader && apiKeyHeader.trim() === env.ADMIN_API_KEY.trim()) {
-            return { uid: env.ADMIN_BOOTSTRAP_UID || 'node_admin_server', role: 'admin' };
-          }
-          if (authHeader && authHeader.startsWith('Bearer ') && authHeader.substring(7).trim() === env.ADMIN_API_KEY.trim()) {
-            return { uid: env.ADMIN_BOOTSTRAP_UID || 'node_admin_server', role: 'admin' };
-          }
-        }
-        const { user } = await getAuthUser();
-        await verifyAdminUser(user.uid, env, firestore);
-        return user;
-      };
-
-      // Subscription Client Endpoints
-      if (path === '/subscription/status' && method === 'GET') {
-        const queryInstId = url.searchParams.get('instituteId') || undefined;
-        const { instituteId } = await getAuthUser(queryInstId);
-        const data = await new SubscriptionService(firestore).getSubscriptionStatus(instituteId);
-        return jsonResponse({ success: true, data }, 200, origin);
-      }
-      if (path === '/subscription/start-trial' && method === 'POST') {
-        const body = await parseJsonBody(request);
-        const { user, instituteId } = await getAuthUser(body.instituteId);
-        const data = await new TrialService(firestore).startAutomaticTrial(instituteId, user.uid);
-        return jsonResponse({ success: true, data }, 200, origin);
-      }
-      if (path === '/subscription/refresh' && method === 'POST') {
-        const queryInstId = url.searchParams.get('instituteId') || undefined;
-        const { instituteId } = await getAuthUser(queryInstId);
-        const data = await new SubscriptionService(firestore).getSubscriptionStatus(instituteId);
-        return jsonResponse({ success: true, refreshed: true, data }, 200, origin);
-      }
-      if (path === '/subscription/create-order' && method === 'POST') {
-        const body = await parseJsonBody(request);
-        const { user, instituteId } = await getAuthUser(body.instituteId);
-        const planId = assertRequiredString(body.planId, 'planId');
-        const isAnnual = Boolean(body.isAnnual);
-        const data = await new PaymentService(env, firestore).createOrder(instituteId, planId, user.uid, isAnnual);
-        return jsonResponse({ success: data.success, ...data, data }, 200, origin);
-      }
-      if (path === '/subscription/verify-payment' && method === 'POST') {
-        const body = await parseJsonBody(request);
-        const { user, instituteId } = await getAuthUser(body.instituteId);
-        const data = await new PaymentService(env, firestore).verifyPayment({
-          instituteId,
-          planId: assertRequiredString(body.planId, 'planId'),
-          paymentId: assertRequiredString(body.paymentId, 'paymentId'),
-          orderId: assertRequiredString(body.orderId, 'orderId'),
-          signature: assertRequiredString(body.signature, 'signature'),
-          userUid: user.uid,
-          idempotencyKey: body.idempotencyKey,
-        });
-        return jsonResponse({ success: data.success, data }, 200, origin);
-      }
-      if (path === '/subscription/webhook' && method === 'POST') {
-        const signatureHeader = request.headers.get('X-Razorpay-Signature') || request.headers.get('x-razorpay-signature');
-        const rawBody = await request.text();
-        const data = await new PaymentService(env, firestore).processWebhook(rawBody, signatureHeader);
-        return jsonResponse({ success: true, data }, 200, origin);
-      }
-
-      // Admin Endpoints
-      if (path === '/admin' && method === 'GET') {
-        const redirectUrl = env.ADMIN_DASHBOARD_URL && env.ADMIN_DASHBOARD_URL.trim().length > 0
-          ? env.ADMIN_DASHBOARD_URL.trim()
-          : 'http://localhost:3000';
-        return Response.redirect(redirectUrl, 302);
-      }
-      if (path === '/admin/analytics' && method === 'GET') {
-        await getAuthAdmin();
-        const [institutes, subscriptions, payments] = await Promise.all([
-          firestore.runQuery('institutes', [], 200),
-          firestore.runQuery('subscriptions', [], 200),
-          firestore.runQuery('subscription_payments', [], 200),
+            {
+                update: {
+                    name: `subscription_audit_logs/log_${Date.now()}`,
+                    fields: {
+                        action: 'ADMIN_TRIAL_GRANTED',
+                        instituteId,
+                        performedBy: adminUid,
+                        oldValue: institute.subscriptionStatus || 'unknown',
+                        newValue: `trial_${durationDays}d`,
+                        reason: reason || 'Administrative trial grant',
+                        timestamp: nowIso(),
+                    },
+                },
+            },
         ]);
-        let activeSubscriptions = 0, activeTrials = 0, expiredSubscriptions = 0, revokedSubscriptions = 0, expiringSoon = 0;
-        const now = Date.now();
-        for (const inst of institutes) {
-          const s = inst.subscriptionStatus;
-          if (s === 'active') activeSubscriptions++;
-          else if (s === 'trial') activeTrials++;
-          else if (s === 'expired') expiredSubscriptions++;
-          else if (s === 'revoked') revokedSubscriptions++;
-          if (inst.trialEndsAt) {
-            const endMs = new Date(inst.trialEndsAt).getTime();
-            if (endMs > now && endMs - now <= 7 * 24 * 60 * 60 * 1000) expiringSoon++;
-          }
+        return {
+            success: true,
+            instituteId,
+            trialEndsAt: endAt.toISOString(),
+            durationDays,
+            licenseKey,
+            status: 'trial',
+        };
+    }
+    async revokeSubscription(instituteId, reason, adminUid) {
+        const institute = await this.firestore.getDocument(`institutes/${instituteId}`);
+        if (!institute) {
+            throw new NotFoundError(`Institute ${instituteId} not found`);
         }
+        const writes = [
+            {
+                update: {
+                    name: `institutes/${instituteId}`,
+                    fields: {
+                        subscriptionStatus: 'revoked',
+                        updatedAt: nowIso(),
+                    },
+                    updateMask: ['subscriptionStatus', 'updatedAt'],
+                },
+            },
+            {
+                update: {
+                    name: `institutes/${instituteId}/license/current`,
+                    fields: {
+                        status: 'revoked',
+                        validUntil: nowIso(),
+                        updatedAt: nowIso(),
+                    },
+                    updateMask: ['status', 'validUntil', 'updatedAt'],
+                },
+            },
+            {
+                update: {
+                    name: `subscription_audit_logs/log_${Date.now()}`,
+                    fields: {
+                        action: 'ADMIN_SUBSCRIPTION_REVOKED',
+                        instituteId,
+                        performedBy: adminUid,
+                        oldValue: institute.subscriptionStatus || 'unknown',
+                        newValue: 'revoked',
+                        reason: reason || 'Administrative revocation',
+                        timestamp: nowIso(),
+                    },
+                },
+            },
+        ];
+        if (institute.activeSubscriptionId) {
+            const subDoc = await this.firestore.getDocument(`subscriptions/${institute.activeSubscriptionId}`);
+            if (subDoc) {
+                writes.push({
+                    update: {
+                        name: `subscriptions/${institute.activeSubscriptionId}`,
+                        fields: {
+                            status: 'revoked',
+                            updatedAt: nowIso(),
+                        },
+                        updateMask: ['status', 'updatedAt'],
+                    },
+                });
+            }
+        }
+        await this.firestore.commitBatchWrites(writes);
+        return {
+            success: true,
+            instituteId,
+            status: 'revoked',
+            message: 'Subscription or trial successfully revoked',
+        };
+    }
+}
+
+// === src/subscription/payment-service.ts ===
+/**
+ * Decodes a 64-character hexadecimal signature string into a 32-byte Uint8Array.
+ * Returns null if length is not exactly 64 or if non-hex characters are present.
+ */
+function hexToBytes(hex) {
+    if (!hex || typeof hex !== 'string')
+        return null;
+    const trimmed = hex.trim();
+    if (trimmed.length !== 64) {
+        return null;
+    }
+    const bytes = new Uint8Array(32);
+    for (let i = 0; i < 64; i += 2) {
+        const byte = parseInt(trimmed.slice(i, i + 2), 16);
+        if (Number.isNaN(byte)) {
+            return null;
+        }
+        bytes[i / 2] = byte;
+    }
+    return bytes;
+}
+/**
+ * Constant-time byte comparison using invariant bitwise XOR accumulation loop.
+ * Compatible with Cloudflare Workers (workerd) runtime without Node.js crypto.timingSafeEqual.
+ */
+function timingSafeEqualBytes(a, b) {
+    if (!a || !b || a.byteLength !== b.byteLength) {
+        return false;
+    }
+    let diff = 0;
+    for (let i = 0; i < a.byteLength; i++) {
+        diff |= a[i] ^ b[i];
+    }
+    return diff === 0;
+}
+/**
+ * Constant-time UTF-8 string comparison to prevent timing side-channels on API keys/secrets.
+ */
+function timingSafeEqualStrings(a, b) {
+    const encoder = new TextEncoder();
+    const bufA = encoder.encode(a);
+    const bufB = encoder.encode(b);
+    if (bufA.byteLength !== bufB.byteLength) {
+        // Run dummy comparison of equal length before returning false
+        timingSafeEqualBytes(bufA, bufA);
+        return false;
+    }
+    return timingSafeEqualBytes(bufA, bufB);
+}
+/**
+ * Validates a Razorpay HMAC-SHA256 hex signature against an expected ArrayBuffer
+ * in constant time without timing side-channel leakage.
+ */
+function verifySignatureConstantTime(expectedBuffer, receivedHex) {
+    const receivedBytes = hexToBytes(receivedHex);
+    if (!receivedBytes) {
+        return false;
+    }
+    const expectedBytes = new Uint8Array(expectedBuffer);
+    return timingSafeEqualBytes(expectedBytes, receivedBytes);
+}
+class PaymentService {
+    env;
+    firestore;
+    constructor(env, firestore) {
+        this.env = env;
+        this.firestore = firestore;
+    }
+    isConfigured() {
+        return Boolean(this.env.RAZORPAY_KEY_ID &&
+            this.env.RAZORPAY_KEY_SECRET &&
+            this.env.RAZORPAY_KEY_ID.trim().length > 0 &&
+            this.env.RAZORPAY_KEY_SECRET.trim().length > 0);
+    }
+    async getActivePlans() {
+        return (await resolveDynamicPlans(this.firestore));
+    }
+    async createOrder(instituteId, planId, userUid, isAnnual = false) {
+        const plans = await this.getActivePlans();
+        const plan = plans.find((p) => p.id === planId) || SUBSCRIPTION_PLANS.find((p) => p.id === planId);
+        if (!plan) {
+            throw new AppError(`Invalid plan ID: ${planId}`, 400);
+        }
+        const effectivePriceINR = isAnnual
+            ? (plan.annualPriceINR || plan.priceINR * 12)
+            : plan.priceINR;
+        if (!this.isConfigured()) {
+            return {
+                success: false,
+                configured: false,
+                code: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
+                message: 'Razorpay payment gateway credentials (RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET) are not configured on the backend. Subscriptions cannot be purchased yet. Please use the 7-day trial or contact institute administration.',
+                planId: plan.id,
+                amountINR: effectivePriceINR,
+                isAnnual: Boolean(isAnnual),
+            };
+        }
+        // Call Razorpay API to generate order
+        const amountInPaise = effectivePriceINR * 100;
+        const authHeader = btoa(`${this.env.RAZORPAY_KEY_ID}:${this.env.RAZORPAY_KEY_SECRET}`);
+        const res = await fetch('https://api.razorpay.com/v1/orders', {
+            method: 'POST',
+            headers: {
+                Authorization: `Basic ${authHeader}`,
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+                amount: amountInPaise,
+                currency: 'INR',
+                receipt: `rcpt_${instituteId.substring(0, 8)}_${Date.now()}`,
+                notes: {
+                    instituteId,
+                    planId: plan.id,
+                    isAnnual: String(Boolean(isAnnual)),
+                    requestedBy: userUid,
+                },
+            }),
+        });
+        if (!res.ok) {
+            const err = await res.text();
+            console.error('Razorpay order creation error:', err);
+            throw new AppError('Failed to initialize payment order with gateway', 502);
+        }
+        const orderData = (await res.json());
+        // Record order in Firestore for plan and price binding verification
+        await this.firestore.setDocument(`institutes/${instituteId}/subscription_orders/${orderData.id}`, {
+            orderId: orderData.id,
+            instituteId,
+            planId: plan.id,
+            amount: effectivePriceINR,
+            isAnnual: Boolean(isAnnual),
+            currency: 'INR',
+            status: 'created',
+            createdAt: nowIso(),
+        });
+        return {
+            success: true,
+            configured: true,
+            orderId: orderData.id,
+            keyId: this.env.RAZORPAY_KEY_ID,
+            amount: orderData.amount,
+            currency: orderData.currency,
+            planId: plan.id,
+            planName: plan.name,
+            isAnnual: Boolean(isAnnual),
+        };
+    }
+    async verifyPayment(params) {
+        const { instituteId, planId, paymentId, orderId, signature, userUid } = params;
+        if (!paymentId || !orderId || !signature) {
+            throw new AppError('Missing paymentId, orderId, or signature for verification', 400);
+        }
+        if (!this.isConfigured()) {
+            return {
+                success: false,
+                configured: false,
+                code: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
+                message: 'Payment verification is disabled: Razorpay credentials are not yet configured on the server. No fake activations are permitted.',
+            };
+        }
+        // Validate plan exists
+        const plans = await this.getActivePlans();
+        const plan = plans.find((p) => p.id === planId) || SUBSCRIPTION_PLANS.find((p) => p.id === planId);
+        if (!plan) {
+            throw new AppError(`Invalid plan ID: ${planId}`, 400, 'INVALID_PLAN_ID');
+        }
+        // Verify HMAC-SHA256 signature first to guarantee cryptographic authenticity
+        const secret = this.env.RAZORPAY_KEY_SECRET;
+        const encoder = new TextEncoder();
+        const keyData = encoder.encode(secret);
+        const key = await crypto.subtle.importKey('raw', keyData, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+        const payload = `${orderId}|${paymentId}`;
+        const signatureBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(payload));
+        if (!verifySignatureConstantTime(signatureBuffer, signature)) {
+            throw new AppError('Invalid payment signature verification failed', 400, 'INVALID_SIGNATURE');
+        }
+        const idempotencyKey = params.idempotencyKey || `pay_${paymentId}`;
+        const idempotencyDocPath = `subscription_idempotency/${instituteId}_${idempotencyKey}`;
+        // Check scoped idempotency cache with parameter binding validation
+        const cachedIdempotency = await this.firestore.getDocument(idempotencyDocPath);
+        if (cachedIdempotency) {
+            // Validate that stored parameters match incoming request exactly BEFORE checking result
+            if (cachedIdempotency.paymentId !== paymentId ||
+                cachedIdempotency.orderId !== orderId ||
+                cachedIdempotency.instituteId !== instituteId ||
+                (cachedIdempotency.planId && cachedIdempotency.planId !== plan.id)) {
+                throw new ConflictError('Idempotency key reuse detected with mismatched payment parameters');
+            }
+            if (cachedIdempotency.result) {
+                return cachedIdempotency.result;
+            }
+        }
+        // Verify plan & price binding against recorded order if present
+        const orderDoc = await this.firestore.getDocument(`institutes/${instituteId}/subscription_orders/${orderId}`);
+        const isAnnualOrder = Boolean(orderDoc?.isAnnual);
+        const expectedPriceINR = isAnnualOrder
+            ? (plan.annualPriceINR || plan.priceINR * 12)
+            : plan.priceINR;
+        if (orderDoc) {
+            if (orderDoc.planId && orderDoc.planId !== plan.id) {
+                throw new AppError(`Payment tampering detected: Order ${orderId} was created for plan '${orderDoc.planId}', but verification requested '${plan.id}'`, 400, 'PLAN_MISMATCH');
+            }
+            if (orderDoc.amount && orderDoc.amount !== expectedPriceINR) {
+                throw new AppError(`Payment tampering detected: Order amount ₹${orderDoc.amount} does not match expected plan price ₹${expectedPriceINR}`, 400, 'AMOUNT_MISMATCH');
+            }
+        }
+        // Check duplicate payment
+        const existingPayment = await this.firestore.getDocument(`subscription_payments/${paymentId}`);
+        if (existingPayment) {
+            throw new ConflictError(`Payment ${paymentId} has already been processed and activated`);
+        }
+        const startAt = nowUtc();
+        const durationDays = isAnnualOrder ? 365 : (plan.durationDays || 30);
+        const endAt = addDays(startAt, durationDays);
+        const subscriptionId = `sub_${instituteId}_${Date.now()}`;
+        const licenseKey = `LIC-PAID-${plan.id.toUpperCase()}-${Date.now().toString().slice(-6)}`;
+        const result = {
+            success: true,
+            configured: true,
+            subscriptionId,
+            licenseKey,
+            planId: plan.id,
+            status: 'active',
+            validUntil: endAt.toISOString(),
+        };
+        // Concurrency-safe atomic commit with existence precondition on subscription_payments/${paymentId}
+        try {
+            await this.firestore.commitBatchWrites([
+                {
+                    currentDocument: { exists: false },
+                    update: {
+                        name: `subscription_payments/${paymentId}`,
+                        fields: {
+                            paymentId,
+                            instituteId,
+                            orderId,
+                            razorpayPaymentId: paymentId,
+                            planId: plan.id,
+                            amount: expectedPriceINR,
+                            isAnnual: isAnnualOrder,
+                            currency: 'INR',
+                            status: 'captured',
+                            subscriptionId,
+                            verifiedAt: nowIso(),
+                            createdAt: nowIso(),
+                        },
+                    },
+                },
+                {
+                    update: {
+                        name: `subscriptions/${subscriptionId}`,
+                        fields: {
+                            subscriptionId,
+                            instituteId,
+                            planId: plan.id,
+                            planName: plan.name,
+                            amount: expectedPriceINR,
+                            isAnnual: isAnnualOrder,
+                            currency: 'INR',
+                            status: 'active',
+                            startAt: startAt.toISOString(),
+                            endAt: endAt.toISOString(),
+                            source: 'razorpay',
+                            paymentId,
+                            licenseKey,
+                            createdBy: userUid,
+                            createdAt: nowIso(),
+                            updatedAt: nowIso(),
+                        },
+                    },
+                },
+                {
+                    update: {
+                        name: `institutes/${instituteId}`,
+                        fields: {
+                            subscriptionStatus: 'active',
+                            activeSubscriptionId: subscriptionId,
+                            planTier: plan.id,
+                            licenseKey,
+                            updatedAt: nowIso(),
+                        },
+                        updateMask: [
+                            'subscriptionStatus',
+                            'activeSubscriptionId',
+                            'planTier',
+                            'licenseKey',
+                            'updatedAt',
+                        ],
+                    },
+                },
+                {
+                    update: {
+                        name: `institutes/${instituteId}/license/current`,
+                        fields: {
+                            licenseKey,
+                            planId: plan.id,
+                            status: 'active',
+                            isTrial: false,
+                            paymentId,
+                            activatedAt: startAt.toISOString(),
+                            validUntil: endAt.toISOString(),
+                            updatedAt: nowIso(),
+                        },
+                        updateMask: [
+                            'licenseKey',
+                            'planId',
+                            'status',
+                            'isTrial',
+                            'paymentId',
+                            'activatedAt',
+                            'validUntil',
+                            'updatedAt',
+                        ],
+                    },
+                },
+                {
+                    update: {
+                        name: `subscription_audit_logs/log_${Date.now()}`,
+                        fields: {
+                            action: 'PAYMENT_VERIFIED_SUBSCRIPTION_ACTIVATED',
+                            instituteId,
+                            performedBy: userUid,
+                            oldValue: 'pending_or_trial',
+                            newValue: `active_${plan.id}`,
+                            reason: `Razorpay payment verified: ${paymentId}`,
+                            timestamp: nowIso(),
+                        },
+                    },
+                },
+                {
+                    update: {
+                        name: idempotencyDocPath,
+                        fields: {
+                            result,
+                            paymentId,
+                            orderId,
+                            instituteId,
+                            planId: plan.id,
+                            createdAt: nowIso(),
+                        },
+                    },
+                },
+            ]);
+        }
+        catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            if (errMsg.includes('already exists') ||
+                errMsg.includes('ALREADY_EXISTS') ||
+                errMsg.includes('FAILED_PRECONDITION')) {
+                throw new ConflictError(`Payment ${paymentId} has already been processed and activated`);
+            }
+            throw err;
+        }
+        return result;
+    }
+    async processWebhook(rawBody, signatureHeader) {
+        const webhookSecret = this.env.RAZORPAY_WEBHOOK_SECRET;
+        if (!webhookSecret || webhookSecret.trim().length === 0) {
+            throw new AppError('Razorpay webhook secret is not configured on the server', 503);
+        }
+        if (!signatureHeader) {
+            throw new AppError('Missing X-Razorpay-Signature header', 400);
+        }
+        // Verify webhook HMAC-SHA256 signature
+        const encoder = new TextEncoder();
+        const keyData = encoder.encode(webhookSecret);
+        const key = await crypto.subtle.importKey('raw', keyData, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+        const signatureBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(rawBody));
+        if (!verifySignatureConstantTime(signatureBuffer, signatureHeader)) {
+            throw new AppError('Invalid webhook signature verification failed', 400, 'INVALID_WEBHOOK_SIGNATURE');
+        }
+        const event = JSON.parse(rawBody);
+        // Log the incoming webhook event
+        await this.firestore.setDocument(`subscription_audit_logs/webhook_${Date.now()}`, {
+            action: `WEBHOOK_EVENT_${event.event.toUpperCase().replace(/\./g, '_')}`,
+            event: event.event,
+            timestamp: nowIso(),
+        });
+        if (event.event === 'payment.captured' || event.event === 'order.paid') {
+            const paymentEntity = event.payload?.payment?.entity;
+            const orderEntity = event.payload?.order?.entity;
+            const paymentId = paymentEntity?.id;
+            const orderId = paymentEntity?.order_id || orderEntity?.id;
+            const instituteId = paymentEntity?.notes?.instituteId || orderEntity?.notes?.instituteId;
+            const planId = paymentEntity?.notes?.planId || orderEntity?.notes?.planId || 'core99';
+            if (paymentId && orderId && instituteId) {
+                const existingPayment = await this.firestore.getDocument(`subscription_payments/${paymentId}`);
+                if (!existingPayment) {
+                    const plans = await this.getActivePlans();
+                    const plan = matchPlanById(plans, planId);
+                    const orderDoc = await this.firestore.getDocument(`institutes/${instituteId}/subscription_orders/${orderId}`);
+                    const isAnnualOrder = Boolean(orderDoc?.isAnnual) ||
+                        paymentEntity?.notes?.isAnnual === 'true' ||
+                        orderEntity?.notes?.isAnnual === 'true';
+                    const effectivePriceINR = orderDoc?.amount ??
+                        (typeof paymentEntity?.amount === 'number' && paymentEntity.amount > 0
+                            ? Math.round(paymentEntity.amount / 100)
+                            : (isAnnualOrder ? (plan.annualPriceINR || plan.priceINR * 12) : plan.priceINR));
+                    const durationDays = isAnnualOrder ? 365 : (plan.durationDays || 30);
+                    const startAt = nowUtc();
+                    const endAt = addDays(startAt, durationDays);
+                    const subscriptionId = `sub_${instituteId}_${Date.now()}`;
+                    const licenseKey = `LIC-PAID-${plan.id.toUpperCase()}-${Date.now().toString().slice(-6)}`;
+                    await this.firestore.commitBatchWrites([
+                        {
+                            currentDocument: { exists: false },
+                            update: {
+                                name: `subscription_payments/${paymentId}`,
+                                fields: {
+                                    paymentId,
+                                    instituteId,
+                                    orderId,
+                                    planId: plan.id,
+                                    amount: effectivePriceINR,
+                                    isAnnual: isAnnualOrder,
+                                    currency: 'INR',
+                                    status: 'captured',
+                                    subscriptionId,
+                                    source: 'webhook',
+                                    verifiedAt: nowIso(),
+                                    createdAt: nowIso(),
+                                },
+                            },
+                        },
+                        {
+                            update: {
+                                name: `subscriptions/${subscriptionId}`,
+                                fields: {
+                                    subscriptionId,
+                                    instituteId,
+                                    planId: plan.id,
+                                    planName: plan.name,
+                                    amount: effectivePriceINR,
+                                    isAnnual: isAnnualOrder,
+                                    currency: 'INR',
+                                    status: 'active',
+                                    startAt: startAt.toISOString(),
+                                    endAt: endAt.toISOString(),
+                                    source: 'razorpay_webhook',
+                                    paymentId,
+                                    licenseKey,
+                                    createdBy: instituteId,
+                                    createdAt: nowIso(),
+                                    updatedAt: nowIso(),
+                                },
+                            },
+                        },
+                        {
+                            update: {
+                                name: `institutes/${instituteId}`,
+                                fields: {
+                                    subscriptionStatus: 'active',
+                                    activeSubscriptionId: subscriptionId,
+                                    planTier: plan.id,
+                                    licenseKey,
+                                    updatedAt: nowIso(),
+                                },
+                                updateMask: [
+                                    'subscriptionStatus',
+                                    'activeSubscriptionId',
+                                    'planTier',
+                                    'licenseKey',
+                                    'updatedAt',
+                                ],
+                            },
+                        },
+                        {
+                            update: {
+                                name: `institutes/${instituteId}/license/current`,
+                                fields: {
+                                    licenseKey,
+                                    planId: plan.id,
+                                    status: 'active',
+                                    isTrial: false,
+                                    paymentId,
+                                    activatedAt: startAt.toISOString(),
+                                    validUntil: endAt.toISOString(),
+                                    updatedAt: nowIso(),
+                                },
+                                updateMask: [
+                                    'licenseKey',
+                                    'planId',
+                                    'status',
+                                    'isTrial',
+                                    'paymentId',
+                                    'activatedAt',
+                                    'validUntil',
+                                    'updatedAt',
+                                ],
+                            },
+                        },
+                    ]);
+                }
+            }
+        }
+        return { success: true, event: event.event, received: true };
+    }
+}
+
+// === src/subscription/expiry-service.ts ===
+class ExpiryService {
+    env;
+    firestore;
+    constructor(env, firestore) {
+        this.env = env;
+        this.firestore = firestore;
+    }
+    async processDailyExpirations() {
+        let processed = 0;
+        let expired = 0;
+        let notificationsSent = 0;
+        // Query institutes that have trial or active status in batches
+        const activeInstitutes = await this.firestore.runQuery('institutes', [{ field: 'subscriptionStatus', op: 'EQUAL', value: 'active' }], 100);
+        const trialInstitutes = await this.firestore.runQuery('institutes', [{ field: 'subscriptionStatus', op: 'EQUAL', value: 'trial' }], 100);
+        const candidates = [...activeInstitutes, ...trialInstitutes];
+        for (const inst of candidates) {
+            processed++;
+            const instituteId = inst._id || inst.id;
+            if (!instituteId)
+                continue;
+            let endAt = inst.trialEndsAt || null;
+            if (inst.activeSubscriptionId) {
+                const sub = await this.firestore.getDocument(`subscriptions/${inst.activeSubscriptionId}`);
+                if (sub?.endAt)
+                    endAt = sub.endAt;
+            }
+            if (!endAt)
+                continue;
+            const expiryDate = new Date(endAt);
+            const daysLeft = remainingDays(expiryDate);
+            // Check if expired
+            if (isPast(expiryDate)) {
+                await this.firestore.setDocument(`institutes/${instituteId}`, {
+                    subscriptionStatus: 'expired',
+                    updatedAt: nowIso(),
+                });
+                await this.firestore.setDocument(`institutes/${instituteId}/license/current`, {
+                    status: 'expired',
+                    updatedAt: nowIso(),
+                });
+                if (inst.activeSubscriptionId) {
+                    await this.firestore.setDocument(`subscriptions/${inst.activeSubscriptionId}`, {
+                        status: 'expired',
+                        updatedAt: nowIso(),
+                    });
+                }
+                expired++;
+                // Send expiry notification with idempotency check
+                const sent = await this.sendNotificationIfPending(instituteId, 'expiry_0d', 'Subscription Expired', 'Your RyuBreed Academia subscription has expired. Renew to resume cloud operations.');
+                if (sent)
+                    notificationsSent++;
+                continue;
+            }
+            // Pre-expiry notifications: 7 days, 2 days, 1 day (using resilient range brackets with marker deduplication)
+            if (daysLeft <= 7 && daysLeft > 2) {
+                const sent = await this.sendNotificationIfPending(instituteId, 'reminder_7d', 'Subscription Reminder', 'Your RyuBreed Academia subscription expires in 7 days.');
+                if (sent)
+                    notificationsSent++;
+            }
+            else if (daysLeft <= 2 && daysLeft > 1) {
+                const sent = await this.sendNotificationIfPending(instituteId, 'reminder_2d', 'Subscription Reminder', 'Your RyuBreed Academia subscription expires in 2 days.');
+                if (sent)
+                    notificationsSent++;
+            }
+            else if (daysLeft <= 1 && daysLeft > 0) {
+                const sent = await this.sendNotificationIfPending(instituteId, 'reminder_1d', 'Subscription Expiring Tomorrow', 'Your RyuBreed Academia subscription expires tomorrow.');
+                if (sent)
+                    notificationsSent++;
+            }
+        }
+        return { processed, expired, notificationsSent };
+    }
+    async sendNotificationIfPending(instituteId, markerKey, title, body) {
+        const markerPath = `institutes/${instituteId}/notification_markers/${markerKey}`;
+        const existing = await this.firestore.getDocument(markerPath);
+        // 1. If already successfully delivered or permanently marked:
+        if (existing?.status === 'sent' || existing?.status === 'no_token' || existing?.fcmSent === true) {
+            return false;
+        }
+        // 2. Concurrency protection: If currently 'sending' within last 5 minutes, do not overlap
+        if (existing?.status === 'sending' && existing?.lastAttemptAt) {
+            const elapsed = Date.now() - new Date(existing.lastAttemptAt).getTime();
+            if (elapsed < 5 * 60 * 1000) {
+                return false;
+            }
+        }
+        // 3. Mark as 'sending' with incremented attempt count
+        const attemptCount = (existing?.attempts || 0) + 1;
+        await this.firestore.setDocument(markerPath, {
+            markerKey,
+            status: 'sending',
+            attempts: attemptCount,
+            lastAttemptAt: nowIso(),
+            title,
+            body,
+        });
+        // 4. Record in-app notification if first attempt
+        if (attemptCount === 1) {
+            await this.firestore
+                .createDocument(`institutes/${instituteId}`, 'notifications', {
+                title,
+                message: body,
+                type: 'subscription',
+                createdAt: nowIso(),
+                read: false,
+            })
+                .catch((e) => console.warn('In-app notification write notice:', e));
+        }
+        // 5. Fetch device FCM token if available (supports both settings/fcm and root institute doc)
+        const deviceDoc = await this.firestore.getDocument(`institutes/${instituteId}/settings/fcm`);
+        const instDoc = await this.firestore.getDocument(`institutes/${instituteId}`);
+        const token = deviceDoc?.fcmToken || instDoc?.fcmToken;
+        if (!token || token.trim().length === 0) {
+            // No mobile device token registered; mark as 'no_token'
+            await this.firestore.setDocument(markerPath, {
+                markerKey,
+                status: 'no_token',
+                sentAt: nowIso(),
+                title,
+                body,
+                fcmSent: false,
+                note: 'No FCM device token registered for institute',
+            });
+            return true;
+        }
+        // 6. Deliver FCM notification
+        const fcmSuccess = await sendFcmNotification(this.env, {
+            token,
+            title,
+            body,
+            data: {
+                type: 'subscription_alert',
+                instituteId,
+            },
+        });
+        if (fcmSuccess) {
+            // Successfully sent! Permanently mark as 'sent'
+            await this.firestore.setDocument(markerPath, {
+                markerKey,
+                status: 'sent',
+                sentAt: nowIso(),
+                title,
+                body,
+                fcmSent: true,
+                attempts: attemptCount,
+            });
+            return true;
+        }
+        else {
+            // Failed! Mark as 'failed' so next Cron execution can retry
+            await this.firestore.setDocument(markerPath, {
+                markerKey,
+                status: 'failed',
+                lastFailureAt: nowIso(),
+                title,
+                body,
+                fcmSent: false,
+                attempts: attemptCount,
+                error: 'FCM_DELIVERY_FAILED',
+            });
+            return false;
+        }
+    }
+}
+
+// === src/admin/admin-service.ts ===
+class AdminService {
+    firestore;
+    constructor(firestore) {
+        this.firestore = firestore;
+    }
+    async listInstitutes(queryText, limit = 50) {
+        const list = await this.firestore.runQuery('institutes', [], limit);
+        if (!queryText || queryText.trim().length === 0) {
+            return list;
+        }
+        const q = queryText.toLowerCase().trim();
+        return list.filter((inst) => {
+            const name = String(inst.name || '').toLowerCase();
+            const email = String(inst.email || '').toLowerCase();
+            const id = String(inst._id || inst.id || '').toLowerCase();
+            return name.includes(q) || email.includes(q) || id.includes(q);
+        });
+    }
+    async listSubscriptions(statusFilter, limit = 50) {
+        const filters = statusFilter && statusFilter !== 'all'
+            ? [{ field: 'status', op: 'EQUAL', value: statusFilter }]
+            : [];
+        return this.firestore.runQuery('subscriptions', filters, limit);
+    }
+    async getSubscription(subscriptionId) {
+        const sub = await this.firestore.getDocument(`subscriptions/${subscriptionId}`);
+        if (!sub) {
+            throw new NotFoundError(`Subscription ${subscriptionId} not found`);
+        }
+        return sub;
+    }
+    async activateSubscription(instituteId, planTier, durationMonths, reason, adminUid) {
+        if (durationMonths < 1 || durationMonths > 60) {
+            throw new AppError('Duration must be between 1 and 60 months', 400, 'INVALID_INPUT');
+        }
+        const institute = await this.firestore.getDocument(`institutes/${instituteId}`);
+        if (!institute) {
+            throw new NotFoundError(`Institute ${instituteId} not found`);
+        }
+        const plans = await resolveDynamicPlans(this.firestore);
+        const matchedPlan = matchPlanById(plans, planTier);
+        const startAt = nowUtc();
+        const durationDays = durationMonths % 12 === 0
+            ? (durationMonths / 12) * 365
+            : Math.round(durationMonths * (matchedPlan.durationDays || 30));
+        const endAt = addDays(startAt, durationDays);
+        const subscriptionId = `sub_${instituteId}_${Date.now()}`;
+        const licenseKey = `LIC-ADMIN-${matchedPlan.id.toUpperCase()}-${Date.now().toString().slice(-6)}`;
+        await this.firestore.commitBatchWrites([
+            {
+                update: {
+                    name: `subscriptions/${subscriptionId}`,
+                    fields: {
+                        subscriptionId,
+                        instituteId,
+                        planId: matchedPlan.id,
+                        planName: matchedPlan.name,
+                        amount: 0,
+                        planPriceINR: matchedPlan.priceINR,
+                        currency: 'INR',
+                        status: 'active',
+                        startAt: startAt.toISOString(),
+                        endAt: endAt.toISOString(),
+                        source: 'admin_manual',
+                        licenseKey,
+                        createdBy: adminUid,
+                        reason: reason || `Admin plan activation (${durationMonths} months)`,
+                        createdAt: nowIso(),
+                        updatedAt: nowIso(),
+                    },
+                },
+            },
+            {
+                update: {
+                    name: `institutes/${instituteId}`,
+                    fields: {
+                        subscriptionStatus: 'active',
+                        activeSubscriptionId: subscriptionId,
+                        planTier: matchedPlan.id,
+                        licenseKey,
+                        updatedAt: nowIso(),
+                    },
+                    updateMask: [
+                        'subscriptionStatus',
+                        'activeSubscriptionId',
+                        'planTier',
+                        'licenseKey',
+                        'updatedAt',
+                    ],
+                },
+            },
+            {
+                update: {
+                    name: `institutes/${instituteId}/license/current`,
+                    fields: {
+                        licenseKey,
+                        planId: matchedPlan.id,
+                        status: 'active',
+                        isTrial: false,
+                        activatedAt: startAt.toISOString(),
+                        validUntil: endAt.toISOString(),
+                        updatedAt: nowIso(),
+                    },
+                    updateMask: [
+                        'licenseKey',
+                        'planId',
+                        'status',
+                        'isTrial',
+                        'activatedAt',
+                        'validUntil',
+                        'updatedAt',
+                    ],
+                },
+            },
+            {
+                update: {
+                    name: `subscription_audit_logs/log_${Date.now()}`,
+                    fields: {
+                        action: 'ADMIN_PLAN_ACTIVATED',
+                        instituteId,
+                        performedBy: adminUid,
+                        oldValue: institute.subscriptionStatus || 'none',
+                        newValue: `${matchedPlan.id}_${durationMonths}m`,
+                        reason: reason || `Admin activated ${matchedPlan.name} for ${durationMonths} months`,
+                        timestamp: nowIso(),
+                    },
+                },
+            },
+        ]);
+        return {
+            success: true,
+            subscriptionId,
+            instituteId,
+            planId: matchedPlan.id,
+            planName: matchedPlan.name,
+            licenseKey,
+            status: 'active',
+            startAt: startAt.toISOString(),
+            endAt: endAt.toISOString(),
+            validUntil: endAt.toISOString(),
+        };
+    }
+    async extendSubscription(subscriptionId, days, reason, adminUid) {
+        if (days <= 0 || days > 365) {
+            throw new AppError('Extension days must be between 1 and 365', 400);
+        }
+        const sub = await this.firestore.getDocument(`subscriptions/${subscriptionId}`);
+        if (sub && sub.instituteId) {
+            const now = new Date();
+            const currentEnd = sub.endAt ? new Date(sub.endAt) : now;
+            const baseDate = currentEnd.getTime() > now.getTime() ? currentEnd : now;
+            const newEnd = addDays(baseDate, days);
+            await this.firestore.commitBatchWrites([
+                {
+                    update: {
+                        name: `subscriptions/${subscriptionId}`,
+                        fields: {
+                            endAt: newEnd.toISOString(),
+                            status: 'active',
+                            updatedAt: nowIso(),
+                        },
+                        updateMask: ['endAt', 'status', 'updatedAt'],
+                    },
+                },
+                {
+                    update: {
+                        name: `institutes/${sub.instituteId}`,
+                        fields: {
+                            subscriptionStatus: 'active',
+                            updatedAt: nowIso(),
+                        },
+                        updateMask: ['subscriptionStatus', 'updatedAt'],
+                    },
+                },
+                {
+                    update: {
+                        name: `institutes/${sub.instituteId}/license/current`,
+                        fields: {
+                            status: 'active',
+                            validUntil: newEnd.toISOString(),
+                            updatedAt: nowIso(),
+                        },
+                        updateMask: ['status', 'validUntil', 'updatedAt'],
+                    },
+                },
+                {
+                    update: {
+                        name: `subscription_audit_logs/log_${Date.now()}`,
+                        fields: {
+                            action: 'ADMIN_SUBSCRIPTION_EXTENDED',
+                            instituteId: sub.instituteId,
+                            performedBy: adminUid,
+                            oldValue: sub.endAt || 'none',
+                            newValue: newEnd.toISOString(),
+                            reason: reason || `Extended by ${days} days`,
+                            timestamp: nowIso(),
+                        },
+                    },
+                },
+            ]);
+            return {
+                success: true,
+                subscriptionId,
+                instituteId: sub.instituteId,
+                newEndAt: newEnd.toISOString(),
+            };
+        }
+        // Also support extending trial licenses passed as `trial_<instituteId>` or `<instituteId>`
+        const trialInstId = subscriptionId.startsWith('trial_')
+            ? subscriptionId.slice('trial_'.length)
+            : subscriptionId;
+        const institute = await this.firestore.getDocument(`institutes/${trialInstId}`);
+        if (!institute) {
+            throw new NotFoundError(`Subscription ${subscriptionId} not found`);
+        }
+        const now = new Date();
+        const currentEnd = institute.trialEndsAt ? new Date(institute.trialEndsAt) : now;
+        const baseDate = currentEnd.getTime() > now.getTime() ? currentEnd : now;
+        const newEnd = addDays(baseDate, days);
+        await this.firestore.commitBatchWrites([
+            {
+                update: {
+                    name: `institutes/${trialInstId}`,
+                    fields: {
+                        trialEndsAt: newEnd.toISOString(),
+                        subscriptionStatus: 'trial',
+                        updatedAt: nowIso(),
+                    },
+                    updateMask: ['trialEndsAt', 'subscriptionStatus', 'updatedAt'],
+                },
+            },
+            {
+                update: {
+                    name: `institutes/${trialInstId}/license/current`,
+                    fields: {
+                        status: 'active',
+                        isTrial: true,
+                        validUntil: newEnd.toISOString(),
+                        updatedAt: nowIso(),
+                    },
+                    updateMask: ['status', 'isTrial', 'validUntil', 'updatedAt'],
+                },
+            },
+            {
+                update: {
+                    name: `subscription_audit_logs/log_${Date.now()}`,
+                    fields: {
+                        action: 'ADMIN_TRIAL_EXTENDED',
+                        instituteId: trialInstId,
+                        performedBy: adminUid,
+                        oldValue: institute.trialEndsAt || 'none',
+                        newValue: newEnd.toISOString(),
+                        reason: reason || `Extended trial by ${days} days`,
+                        timestamp: nowIso(),
+                    },
+                },
+            },
+        ]);
+        return {
+            success: true,
+            subscriptionId,
+            instituteId: trialInstId,
+            newEndAt: newEnd.toISOString(),
+        };
+    }
+    async listAuditLogs(limit = 100) {
+        return this.firestore.runQuery('subscription_audit_logs', [], limit);
+    }
+}
+
+// === src/admin/analytics-service.ts ===
+class AnalyticsService {
+    firestore;
+    constructor(firestore) {
+        this.firestore = firestore;
+    }
+    async getOverview() {
+        const [institutes, subscriptions, payments] = await Promise.all([
+            this.firestore.runQuery('institutes', [], 200),
+            this.firestore.runQuery('subscriptions', [], 200),
+            this.firestore.runQuery('subscription_payments', [], 200),
+        ]);
+        let activeSubscriptions = 0;
+        let activeTrials = 0;
+        let expiredSubscriptions = 0;
+        let revokedSubscriptions = 0;
+        let expiringSoon = 0;
+        const now = Date.now();
+        const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+        for (const inst of institutes) {
+            const status = inst.subscriptionStatus;
+            if (status === 'active') {
+                activeSubscriptions++;
+            }
+            else if (status === 'trial') {
+                activeTrials++;
+            }
+            else if (status === 'expired') {
+                expiredSubscriptions++;
+            }
+            else if (status === 'revoked') {
+                revokedSubscriptions++;
+            }
+            const endStr = inst.trialEndsAt || null;
+            if (endStr) {
+                const endMs = new Date(endStr).getTime();
+                if (endMs > now && endMs - now <= sevenDaysMs) {
+                    expiringSoon++;
+                }
+            }
+        }
+        // Revenue calculation from verified payments
         let totalRevenueINR = 0;
         for (const p of payments) {
-          const a = Number(p.amount || 0);
-          if (!isNaN(a)) totalRevenueINR += a;
-        }
-        return jsonResponse({
-          success: true,
-          data: {
-            totalInstitutes: institutes.length, activeSubscriptions, activeTrials, expiredSubscriptions, revokedSubscriptions,
-            trialsExpiringSoon: expiringSoon, totalRevenueINR, verifiedPaymentsCount: payments.length, timestamp: nowIso()
-          }
-        }, 200, origin);
-      }
-      if (path === '/admin/institutes' && method === 'GET') {
-        await getAuthAdmin();
-        const search = url.searchParams.get('search')?.toLowerCase() || '';
-        let list = await firestore.runQuery('institutes', [], 100);
-        if (search) {
-          list = list.filter((i) => String(i.name || '').toLowerCase().includes(search) || String(i.email || '').toLowerCase().includes(search) || String(i._id || i.id || '').toLowerCase().includes(search));
-        }
-        return jsonResponse({ success: true, count: list.length, data: list }, 200, origin);
-      }
-      if (path === '/admin/subscriptions' && method === 'GET') {
-        await getAuthAdmin();
-        const status = url.searchParams.get('status');
-        const filters = status && status !== 'all' ? [{ field: 'status', op: 'EQUAL', value: status }] : [];
-        const list = await firestore.runQuery('subscriptions', filters, 100);
-        return jsonResponse({ success: true, count: list.length, data: list }, 200, origin);
-      }
-      if (path.startsWith('/admin/subscriptions/') && method === 'GET') {
-        await getAuthAdmin();
-        const subId = path.substring('/admin/subscriptions/'.length);
-        const sub = await firestore.getDocument('subscriptions/' + subId);
-        if (!sub) throw new NotFoundError('Subscription ' + subId + ' not found');
-        return jsonResponse({ success: true, data: sub }, 200, origin);
-      }
-      if (path === '/admin/trials/grant' && method === 'POST') {
-        const body = await parseJsonBody(request);
-        const admin = await getAuthAdmin();
-        const instituteId = assertRequiredString(body.instituteId, 'instituteId');
-        const durationDays = assertRequiredNumber(body.durationDays, 'durationDays', 0.01);
-        const reason = assertRequiredString(body.reason, 'reason');
-        const idempotencyKey = body.idempotencyKey || request.headers.get('idempotency-key') || undefined;
-
-        if (idempotencyKey && idempotencyKey.trim().length > 0) {
-          const cacheKey = 'admin_idempotency/' + admin.uid + '_' + idempotencyKey.trim();
-          const cached = await firestore.getDocument(cacheKey);
-          if (cached?.result) {
-            return jsonResponse({ success: true, data: cached.result, idempotentReplay: true }, 200, origin);
-          }
-          const data = await new TrialService(firestore).grantAdminTrial(instituteId, durationDays, reason, admin.uid);
-          await firestore.setDocument(cacheKey, { adminUid: admin.uid, idempotencyKey: idempotencyKey.trim(), instituteId, result: data, createdAt: nowIso() });
-          return jsonResponse({ success: true, data }, 200, origin);
-        }
-
-        const data = await new TrialService(firestore).grantAdminTrial(instituteId, durationDays, reason, admin.uid);
-        return jsonResponse({ success: true, data }, 200, origin);
-      }
-      if (path === '/admin/subscriptions/extend' && method === 'POST') {
-        const body = await parseJsonBody(request);
-        const admin = await getAuthAdmin();
-        const subId = assertRequiredString(body.subscriptionId, 'subscriptionId');
-        const days = assertRequiredNumber(body.days, 'days', 1);
-        const reason = assertRequiredString(body.reason, 'reason');
-        const idempotencyKey = body.idempotencyKey || request.headers.get('idempotency-key') || undefined;
-
-        if (idempotencyKey && idempotencyKey.trim().length > 0) {
-          const cacheKey = 'admin_idempotency/' + admin.uid + '_' + idempotencyKey.trim();
-          const cached = await firestore.getDocument(cacheKey);
-          if (cached?.result) {
-            return jsonResponse({ success: true, data: cached.result, idempotentReplay: true }, 200, origin);
-          }
-        }
-
-        const sub = await firestore.getDocument('subscriptions/' + subId);
-        if (!sub || !sub.instituteId) throw new NotFoundError('Subscription ' + subId + ' not found');
-
-        const currentEnd = sub.endAt ? new Date(sub.endAt) : new Date();
-        const newEnd = addDays(currentEnd, days);
-        await firestore.commitBatchWrites([
-          {
-            update: {
-              name: 'subscriptions/' + subId,
-              fields: { endAt: newEnd.toISOString(), status: 'active', updatedAt: nowIso() },
-              updateMask: ['endAt', 'status', 'updatedAt']
+            const amount = Number(p.amount || 0);
+            if (!isNaN(amount)) {
+                totalRevenueINR += amount;
             }
-          },
-          {
-            update: {
-              name: 'institutes/' + sub.instituteId,
-              fields: { subscriptionStatus: 'active', updatedAt: nowIso() },
-              updateMask: ['subscriptionStatus', 'updatedAt']
-            }
-          },
-          {
-            update: {
-              name: 'institutes/' + sub.instituteId + '/license/current',
-              fields: { status: 'active', validUntil: newEnd.toISOString(), updatedAt: nowIso() },
-              updateMask: ['status', 'validUntil', 'updatedAt']
-            }
-          },
-          {
-            update: {
-              name: 'subscription_audit_logs/log_' + Date.now(),
-              fields: {
-                action: 'ADMIN_SUBSCRIPTION_EXTENDED', instituteId: sub.instituteId, performedBy: admin.uid,
-                oldValue: sub.endAt || 'none', newValue: newEnd.toISOString(), reason, timestamp: nowIso()
-              }
-            }
-          }
-        ]);
-        const resultData = { subscriptionId: subId, instituteId: sub.instituteId, newEndAt: newEnd.toISOString() };
-        if (idempotencyKey && idempotencyKey.trim().length > 0) {
-          const cacheKey = 'admin_idempotency/' + admin.uid + '_' + idempotencyKey.trim();
-          await firestore.setDocument(cacheKey, { adminUid: admin.uid, idempotencyKey: idempotencyKey.trim(), subscriptionId: subId, result: resultData, createdAt: nowIso() });
         }
-        return jsonResponse({ success: true, data: resultData }, 200, origin);
-      }
-      if (path === '/admin/subscriptions/revoke' && method === 'POST') {
-        const body = await parseJsonBody(request);
-        const admin = await getAuthAdmin();
-        const instituteId = assertRequiredString(body.instituteId, 'instituteId');
-        const reason = assertRequiredString(body.reason, 'reason');
-        const idempotencyKey = body.idempotencyKey || request.headers.get('idempotency-key') || undefined;
-
-        if (idempotencyKey && idempotencyKey.trim().length > 0) {
-          const cacheKey = 'admin_idempotency/' + admin.uid + '_' + idempotencyKey.trim();
-          const cached = await firestore.getDocument(cacheKey);
-          if (cached?.result) {
-            return jsonResponse({ success: true, data: cached.result, idempotentReplay: true }, 200, origin);
-          }
-          const data = await new TrialService(firestore).revokeSubscription(instituteId, reason, admin.uid);
-          await firestore.setDocument(cacheKey, { adminUid: admin.uid, idempotencyKey: idempotencyKey.trim(), instituteId, result: data, createdAt: nowIso() });
-          return jsonResponse({ success: true, data }, 200, origin);
-        }
-
-        const data = await new TrialService(firestore).revokeSubscription(instituteId, reason, admin.uid);
-        return jsonResponse({ success: true, data }, 200, origin);
-      }
-      if (path === '/admin/audit-logs' && method === 'GET') {
-        await getAuthAdmin();
-        const list = await firestore.runQuery('subscription_audit_logs', [], 100);
-        return jsonResponse({ success: true, count: list.length, data: list }, 200, origin);
-      }
-      if (path === '/admin/plans' && method === 'GET') {
-        await getAuthAdmin();
-        let plans = SUBSCRIPTION_PLANS;
-        try {
-          const doc = await firestore.getDocument('system_config/plans');
-          if (doc && Array.isArray(doc.plans) && doc.plans.length > 0) plans = doc.plans;
-        } catch {}
-        return jsonResponse({ success: true, plans }, 200, origin);
-      }
-      if (path === '/admin/plans' && (method === 'PUT' || method === 'POST')) {
-        const admin = await getAuthAdmin();
-        const body = await parseJsonBody(request);
-        if (!body.plans || !Array.isArray(body.plans) || body.plans.length === 0) {
-          throw new AppError('Invalid plans: Array of plans is required', 400);
-        }
-        const sanitizedPlans = body.plans.map((p) => {
-          const id = assertRequiredString(p.id, 'plan.id');
-          const name = assertRequiredString(p.name, 'plan.name');
-          const priceINR = assertRequiredNumber(p.priceINR, 'plan.priceINR');
-          if (priceINR < 1) throw new AppError('Plan price for ' + name + ' must be at least ₹1', 400);
-          const annualPriceINR = typeof p.annualPriceINR === 'number' && p.annualPriceINR >= 1 ? p.annualPriceINR : priceINR * 12;
-          const durationDays = typeof p.durationDays === 'number' && p.durationDays > 0 ? p.durationDays : 30;
-          const features = Array.isArray(p.features) ? p.features.filter((f) => typeof f === 'string') : [];
-          return { id, name, priceINR, annualPriceINR, durationDays, features };
-        });
-        const payload = { plans: sanitizedPlans, updatedAt: nowIso(), updatedBy: admin.uid };
-        await firestore.setDocument('system_config/plans', payload);
-        await firestore.setDocument('subscription_audit_logs/' + Date.now() + '_plans_update', {
-          action: 'PLANS_UPDATED', adminUid: admin.uid, plans: sanitizedPlans, timestamp: nowIso()
-        });
-        return jsonResponse({ success: true, plans: sanitizedPlans, message: 'Subscription plans updated successfully' }, 200, origin);
-      }
-      if (path === '/admin/cron/trigger-expiry' && method === 'POST') {
-        await getAuthAdmin();
-        const service = new ExpiryService(env, firestore);
-        const result = await service.processDailyExpirations();
-        return jsonResponse({ success: true, result }, 200, origin);
-      }
-
-      return new Response(JSON.stringify({ success: false, error: { code: 'NOT_FOUND', message: 'Route ' + method + ' ' + path + ' not found' } }), {
-        status: 404,
-        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': origin }
-      });
-    } catch (err) {
-      return errorResponse(err, origin);
+        return {
+            totalInstitutes: institutes.length,
+            activeSubscriptions,
+            activeTrials,
+            expiredSubscriptions,
+            revokedSubscriptions,
+            trialsExpiringSoon: expiringSoon,
+            totalRevenueINR,
+            verifiedPaymentsCount: payments.length,
+            timestamp: new Date().toISOString(),
+        };
     }
-  },
+}
 
-  async scheduled(event, env, ctx) {
-    console.log('[Cron Trigger] Starting hourly expiration & notification sweep...');
-    const firestore = new FirestoreClient(env);
-    const service = new ExpiryService(env, firestore);
-    ctx.waitUntil(
-      service.processDailyExpirations().then((res) => {
-        console.log('[Cron Trigger] Complete. Processed: ' + res.processed + ', Expired: ' + res.expired + ', FCM Sent: ' + res.notificationsSent);
-      }).catch((e) => {
-        console.error('[Cron Trigger Error]:', e);
-      })
-    );
-  }
-};
+// === src/routes/public-routes.ts ===
+async function handleHealth(firestore, origin = null) {
+    let firestoreHealth = { healthy: true, latencyMs: 0 };
+    if (firestore) {
+        firestoreHealth = await firestore.checkHealth();
+    }
+    const isHealthy = firestoreHealth.healthy;
+    return jsonResponse({
+        success: isHealthy,
+        status: isHealthy ? 'healthy' : 'degraded',
+        service: 'ryubreed-subscription-api',
+        timestamp: nowIso(),
+        dependencies: {
+            firestore: {
+                status: isHealthy ? 'up' : 'down',
+                latencyMs: firestoreHealth.latencyMs,
+                ...(firestoreHealth.error ? { error: firestoreHealth.error } : {}),
+            },
+        },
+    }, isHealthy ? 200 : 503, origin);
+}
+async function handlePlans(firestore, origin = null) {
+    const plans = await resolveDynamicPlans(firestore);
+    return jsonResponse({
+        success: true,
+        plans,
+        trialDurationDays: 7,
+    }, 200, origin);
+}
 
-export {
-  TrialService,
-  ExpiryService,
-  SubscriptionService,
-  PaymentService,
-  FirestoreClient,
-  SUBSCRIPTION_PLANS,
-  DEFAULT_TRIAL_DAYS,
-  timingSafeEqualBytes,
-  hexToBytes,
-  verifySignatureConstantTime
+// === src/routes/subscription-routes.ts ===
+async function authenticateRequest(request, env, clientSuppliedInstituteId) {
+    const authHeader = request.headers.get('Authorization');
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        throw new UnauthorizedError('Missing or malformed Authorization header');
+    }
+    const token = authHeader.substring(7).trim();
+    // Pass env for token revocation / account disabled check
+    const user = await verifyFirebaseIdToken(token, env.FIREBASE_PROJECT_ID, env);
+    // Derive authoritative institute association from verified token
+    const instituteId = user.uid;
+    // Strict cross-institute IDOR authorization check
+    if (clientSuppliedInstituteId &&
+        clientSuppliedInstituteId.trim().length > 0 &&
+        clientSuppliedInstituteId.trim() !== instituteId) {
+        throw new ForbiddenError('Forbidden: Cross-institute access denied. Institute ID does not match authenticated user');
+    }
+    return { user, instituteId };
+}
+async function handleSubscriptionStatus(request, env, firestore, origin = null) {
+    const url = new URL(request.url);
+    const queryInstId = url.searchParams.get('instituteId') || undefined;
+    const { instituteId } = await authenticateRequest(request, env, queryInstId);
+    const service = new SubscriptionService(firestore);
+    const status = await service.getSubscriptionStatus(instituteId);
+    return jsonResponse({ success: true, data: status }, 200, origin);
+}
+async function handleStartTrial(request, env, firestore, origin = null) {
+    const body = await parseJsonBody(request);
+    const { user, instituteId } = await authenticateRequest(request, env, body.instituteId);
+    const trialService = new TrialService(firestore);
+    const result = await trialService.startAutomaticTrial(instituteId, user.uid);
+    return jsonResponse({ success: true, data: result }, 200, origin);
+}
+async function handleRefreshSubscription(request, env, firestore, origin = null) {
+    const url = new URL(request.url);
+    const queryInstId = url.searchParams.get('instituteId') || undefined;
+    const { instituteId } = await authenticateRequest(request, env, queryInstId);
+    const service = new SubscriptionService(firestore);
+    const status = await service.getSubscriptionStatus(instituteId);
+    return jsonResponse({ success: true, refreshed: true, data: status }, 200, origin);
+}
+async function handleCreateOrder(request, env, firestore, origin = null) {
+    const body = await parseJsonBody(request);
+    const { user, instituteId } = await authenticateRequest(request, env, body.instituteId);
+    const planId = assertRequiredString(body.planId, 'planId');
+    const isAnnual = Boolean(body.isAnnual);
+    const paymentService = new PaymentService(env, firestore);
+    const orderResult = await paymentService.createOrder(instituteId, planId, user.uid, isAnnual);
+    return jsonResponse({ ...orderResult, data: orderResult }, 200, origin);
+}
+async function handleVerifyPayment(request, env, firestore, origin = null) {
+    const body = await parseJsonBody(request);
+    const { user, instituteId } = await authenticateRequest(request, env, body.instituteId);
+    const planId = assertRequiredString(body.planId, 'planId');
+    const paymentId = assertRequiredString(body.paymentId, 'paymentId');
+    const orderId = assertRequiredString(body.orderId, 'orderId');
+    const signature = assertRequiredString(body.signature, 'signature');
+    const idempotencyKey = body.idempotencyKey;
+    const paymentService = new PaymentService(env, firestore);
+    const verifyResult = await paymentService.verifyPayment({
+        instituteId,
+        planId,
+        paymentId,
+        orderId,
+        signature,
+        userUid: user.uid,
+        idempotencyKey,
+    });
+    return jsonResponse({ success: verifyResult.success, data: verifyResult }, 200, origin);
+}
+async function handleRazorpayWebhook(request, env, firestore, origin = null) {
+    const signatureHeader = request.headers.get('X-Razorpay-Signature') ||
+        request.headers.get('x-razorpay-signature');
+    const rawBody = await request.text();
+    const paymentService = new PaymentService(env, firestore);
+    const result = await paymentService.processWebhook(rawBody, signatureHeader);
+    return jsonResponse({ success: true, data: result }, 200, origin);
+}
+
+// === src/routes/admin-routes.ts ===
+async function authenticateAdmin(request, env, firestore) {
+    const authHeader = request.headers.get('Authorization');
+    const apiKeyHeader = request.headers.get('X-Admin-Api-Key');
+    // 1. Constant-time Server-to-Server Authentication via ADMIN_API_KEY
+    if (env.ADMIN_API_KEY && env.ADMIN_API_KEY.trim().length > 0) {
+        const expectedKey = env.ADMIN_API_KEY.trim();
+        const serverAdminUid = env.ADMIN_ID || env.ADMIN_UID || env.ADMIN_BOOTSTRAP_UID || 'node_admin_server';
+        if (apiKeyHeader && timingSafeEqualStrings(apiKeyHeader.trim(), expectedKey)) {
+            return { uid: serverAdminUid, role: 'admin' };
+        }
+        if (authHeader &&
+            authHeader.startsWith('Bearer ') &&
+            timingSafeEqualStrings(authHeader.substring(7).trim(), expectedKey)) {
+            return { uid: serverAdminUid, role: 'admin' };
+        }
+    }
+    // 2. Firebase ID Token Verification + revocation + admin role check
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        throw new UnauthorizedError('Missing or malformed Authorization header');
+    }
+    const token = authHeader.substring(7).trim();
+    const user = await verifyFirebaseIdToken(token, env.FIREBASE_PROJECT_ID, env);
+    await verifyAdminUser(user.uid, env, firestore);
+    return user;
+}
+async function withAdminIdempotency(request, bodyKey, firestore, adminUid, metadata, origin, action) {
+    const idempotencyKey = (typeof bodyKey === 'string' ? bodyKey : undefined) ||
+        request.headers.get('idempotency-key') ||
+        undefined;
+    if (idempotencyKey && idempotencyKey.trim().length > 0) {
+        const trimmedKey = idempotencyKey.trim();
+        const cacheKey = `admin_idempotency/${adminUid}_${trimmedKey}`;
+        const cached = await firestore.getDocument(cacheKey);
+        if (cached?.result) {
+            return jsonResponse({ success: true, data: cached.result, idempotentReplay: true }, 200, origin);
+        }
+        const result = await action();
+        await firestore.setDocument(cacheKey, {
+            adminUid,
+            idempotencyKey: trimmedKey,
+            ...metadata,
+            result,
+            createdAt: new Date().toISOString(),
+        });
+        return jsonResponse({ success: true, data: result }, 200, origin);
+    }
+    const result = await action();
+    return jsonResponse({ success: true, data: result }, 200, origin);
+}
+async function handleAdminAnalytics(request, env, firestore, origin = null) {
+    await authenticateAdmin(request, env, firestore);
+    const analytics = new AnalyticsService(firestore);
+    const data = await analytics.getOverview();
+    return jsonResponse({ success: true, data }, 200, origin);
+}
+async function handleAdminInstitutes(request, env, firestore, origin = null) {
+    await authenticateAdmin(request, env, firestore);
+    const url = new URL(request.url);
+    const search = url.searchParams.get('search') || undefined;
+    const adminService = new AdminService(firestore);
+    const data = await adminService.listInstitutes(search);
+    return jsonResponse({ success: true, count: data.length, data }, 200, origin);
+}
+async function handleAdminSubscriptions(request, env, firestore, origin = null) {
+    await authenticateAdmin(request, env, firestore);
+    const url = new URL(request.url);
+    const status = url.searchParams.get('status') || undefined;
+    const adminService = new AdminService(firestore);
+    const data = await adminService.listSubscriptions(status);
+    return jsonResponse({ success: true, count: data.length, data }, 200, origin);
+}
+async function handleAdminSubscriptionDetails(request, subscriptionId, env, firestore, origin = null) {
+    await authenticateAdmin(request, env, firestore);
+    const adminService = new AdminService(firestore);
+    const data = await adminService.getSubscription(subscriptionId);
+    return jsonResponse({ success: true, data }, 200, origin);
+}
+async function handleAdminGrantTrial(request, env, firestore, origin = null) {
+    const body = await parseJsonBody(request);
+    const admin = await authenticateAdmin(request, env, firestore);
+    const instituteId = assertRequiredString(body.instituteId, 'instituteId');
+    const durationDays = assertRequiredNumber(body.durationDays, 'durationDays', 0.01);
+    const reason = assertRequiredString(body.reason, 'reason');
+    return withAdminIdempotency(request, body.idempotencyKey, firestore, admin.uid, { instituteId }, origin, () => new TrialService(firestore).grantAdminTrial(instituteId, durationDays, reason, admin.uid));
+}
+async function handleAdminActivateSubscription(request, env, firestore, origin = null) {
+    const body = await parseJsonBody(request);
+    const admin = await authenticateAdmin(request, env, firestore);
+    const instituteId = assertRequiredString(body.instituteId, 'instituteId');
+    const planTier = assertRequiredString(body.planTier ?? body.planId, 'planTier');
+    const durationMonths = assertRequiredNumber(body.durationMonths ?? 12, 'durationMonths', 1);
+    const reason = typeof body.reason === 'string' && body.reason.trim().length > 0
+        ? body.reason.trim()
+        : 'Admin plan activation';
+    return withAdminIdempotency(request, body.idempotencyKey, firestore, admin.uid, { instituteId, planTier }, origin, () => new AdminService(firestore).activateSubscription(instituteId, planTier, durationMonths, reason, admin.uid));
+}
+async function handleAdminExtendSubscription(request, env, firestore, origin = null) {
+    const body = await parseJsonBody(request);
+    const admin = await authenticateAdmin(request, env, firestore);
+    const subscriptionId = assertRequiredString(body.subscriptionId, 'subscriptionId');
+    const days = assertRequiredNumber(body.days, 'days', 1);
+    const reason = assertRequiredString(body.reason, 'reason');
+    return withAdminIdempotency(request, body.idempotencyKey, firestore, admin.uid, { subscriptionId }, origin, () => new AdminService(firestore).extendSubscription(subscriptionId, days, reason, admin.uid));
+}
+async function handleAdminRevokeSubscription(request, env, firestore, origin = null) {
+    const body = await parseJsonBody(request);
+    const admin = await authenticateAdmin(request, env, firestore);
+    const instituteId = assertRequiredString(body.instituteId, 'instituteId');
+    const reason = assertRequiredString(body.reason, 'reason');
+    return withAdminIdempotency(request, body.idempotencyKey, firestore, admin.uid, { instituteId }, origin, () => new TrialService(firestore).revokeSubscription(instituteId, reason, admin.uid));
+}
+async function handleAdminAuditLogs(request, env, firestore, origin = null) {
+    await authenticateAdmin(request, env, firestore);
+    const adminService = new AdminService(firestore);
+    const data = await adminService.listAuditLogs();
+    return jsonResponse({ success: true, count: data.length, data }, 200, origin);
+}
+async function handleAdminGetPlans(request, env, firestore, origin = null) {
+    await authenticateAdmin(request, env, firestore);
+    const plans = await resolveDynamicPlans(firestore);
+    return jsonResponse({ success: true, plans }, 200, origin);
+}
+async function handleAdminUpdatePlans(request, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request);
+    if (!body.plans || !Array.isArray(body.plans) || body.plans.length === 0) {
+        throw new AppError('Invalid plans configuration: Array of plans is required', 400);
+    }
+    const sanitizedPlans = body.plans.map((p) => {
+        const id = assertRequiredString(p.id, 'plan.id');
+        const name = assertRequiredString(p.name, 'plan.name');
+        const priceINR = assertRequiredNumber(p.priceINR, 'plan.priceINR');
+        if (priceINR < 1) {
+            throw new AppError(`Plan price for ${name} must be at least ₹1`, 400);
+        }
+        const annualPriceINR = typeof p.annualPriceINR === 'number' && p.annualPriceINR >= 1
+            ? p.annualPriceINR
+            : priceINR * 12;
+        const durationDays = typeof p.durationDays === 'number' && p.durationDays > 0 ? p.durationDays : 30;
+        const features = Array.isArray(p.features)
+            ? p.features.filter((f) => typeof f === 'string')
+            : [];
+        return {
+            id,
+            name,
+            priceINR,
+            annualPriceINR,
+            durationDays,
+            features,
+        };
+    });
+    const payload = {
+        plans: sanitizedPlans,
+        updatedAt: new Date().toISOString(),
+        updatedBy: admin.uid,
+    };
+    await firestore.setDocument('system_config/plans', payload);
+    await firestore.setDocument(`subscription_audit_logs/${Date.now()}_plans_update`, {
+        action: 'PLANS_UPDATED',
+        adminUid: admin.uid,
+        plans: sanitizedPlans,
+        timestamp: new Date().toISOString(),
+    });
+    return jsonResponse({ success: true, plans: sanitizedPlans, message: 'Subscription plans updated successfully' }, 200, origin);
+}
+async function handleAdminTriggerExpiry(request, env, firestore, origin = null) {
+    await authenticateAdmin(request, env, firestore);
+    const adminService = new ExpiryService(env, firestore);
+    const result = await adminService.processDailyExpirations();
+    return jsonResponse({ success: true, result }, 200, origin);
+}
+
+// === src/index.ts ===
+export default {
+    async fetch(request, env, ctx) {
+        const allowedOriginsConfig = env.ALLOWED_ORIGINS || env.PUBLIC_APP_ORIGIN;
+        const cors = resolveCorsOrigin(request, allowedOriginsConfig);
+        // 1. Handle CORS preflight
+        if (request.method === 'OPTIONS') {
+            return handleCors(request, allowedOriginsConfig);
+        }
+        // 2. Reject unauthorized browser origins for state-changing or data requests
+        if (request.headers.get('Origin') && !cors.isAllowed) {
+            return new Response(JSON.stringify({
+                success: false,
+                error: {
+                    code: 'FORBIDDEN',
+                    message: 'CORS origin not allowed by server policy',
+                },
+            }), {
+                status: 403,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }
+        const allowOrigin = cors.allowOriginHeader;
+        const url = new URL(request.url);
+        const path = url.pathname.replace(/\/+$/, '') || '/';
+        const method = request.method.toUpperCase();
+        // 3. Request Body Size Enforcement (1MB max payload to prevent DoS)
+        const MAX_BODY_SIZE = 1024 * 1024;
+        const contentLength = request.headers.get('content-length');
+        if (contentLength && parseInt(contentLength, 10) > MAX_BODY_SIZE) {
+            return new Response(JSON.stringify({
+                success: false,
+                error: {
+                    code: 'PAYLOAD_TOO_LARGE',
+                    message: 'Request payload exceeds 1MB limit',
+                },
+            }), {
+                status: 413,
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(allowOrigin ? { 'Access-Control-Allow-Origin': allowOrigin } : {}),
+                },
+            });
+        }
+        // 4. Category-specific rate limiting
+        let rateLimitResult;
+        if (path.startsWith('/admin/')) {
+            rateLimitResult = await createRateLimiter(env, 'admin')(request, rateLimitKeys.byUserId);
+        }
+        else if (path === '/subscription/webhook') {
+            rateLimitResult = await createRateLimiter(env, 'subscription')(request, rateLimitKeys.byIp);
+        }
+        else if (path.startsWith('/subscription/') && path !== '/subscription/plans') {
+            rateLimitResult = await createRateLimiter(env, 'subscription')(request, rateLimitKeys.byUserId);
+        }
+        else {
+            rateLimitResult = await createRateLimiter(env, 'public')(request, rateLimitKeys.byIp);
+        }
+        if (!rateLimitResult.allowed) {
+            return new Response(JSON.stringify({
+                success: false,
+                error: {
+                    code: 'RATE_LIMIT_EXCEEDED',
+                    message: 'Too many requests. Please try again later.',
+                    retryAfter: rateLimitResult.retryAfter,
+                },
+            }), {
+                status: 429,
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Retry-After': (rateLimitResult.retryAfter || 60).toString(),
+                    ...rateLimitResult.headers,
+                    ...(allowOrigin ? { 'Access-Control-Allow-Origin': allowOrigin } : {}),
+                },
+            });
+        }
+        try {
+            const firestore = new FirestoreClient(env);
+            // Public routes
+            if (path === '/health' && method === 'GET') {
+                return await handleHealth(firestore, allowOrigin);
+            }
+            if (path === '/subscription/plans' && method === 'GET') {
+                return await handlePlans(firestore, allowOrigin);
+            }
+            // Subscription authenticated routes
+            if (path === '/subscription/status' && method === 'GET') {
+                return await handleSubscriptionStatus(request, env, firestore, allowOrigin);
+            }
+            if (path === '/subscription/start-trial' && method === 'POST') {
+                return await handleStartTrial(request, env, firestore, allowOrigin);
+            }
+            if (path === '/subscription/refresh' && method === 'POST') {
+                return await handleRefreshSubscription(request, env, firestore, allowOrigin);
+            }
+            if (path === '/subscription/create-order' && method === 'POST') {
+                return await handleCreateOrder(request, env, firestore, allowOrigin);
+            }
+            if (path === '/subscription/verify-payment' && method === 'POST') {
+                return await handleVerifyPayment(request, env, firestore, allowOrigin);
+            }
+            if (path === '/subscription/webhook' && method === 'POST') {
+                return await handleRazorpayWebhook(request, env, firestore, allowOrigin);
+            }
+            // Admin redirect
+            if (path === '/admin' && method === 'GET') {
+                const redirectUrl = env.ADMIN_DASHBOARD_URL && env.ADMIN_DASHBOARD_URL.trim().length > 0
+                    ? env.ADMIN_DASHBOARD_URL.trim()
+                    : 'http://localhost:3000';
+                return Response.redirect(redirectUrl, 302);
+            }
+            // Admin API routes
+            if (path === '/admin/analytics' && method === 'GET') {
+                return await handleAdminAnalytics(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/institutes' && method === 'GET') {
+                return await handleAdminInstitutes(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/subscriptions' && method === 'GET') {
+                return await handleAdminSubscriptions(request, env, firestore, allowOrigin);
+            }
+            if (path.startsWith('/admin/subscriptions/') && method === 'GET') {
+                const id = path.substring('/admin/subscriptions/'.length);
+                return await handleAdminSubscriptionDetails(request, id, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/trials/grant' && method === 'POST') {
+                return await handleAdminGrantTrial(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/subscriptions/activate' && method === 'POST') {
+                return await handleAdminActivateSubscription(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/subscriptions/extend' && method === 'POST') {
+                return await handleAdminExtendSubscription(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/subscriptions/revoke' && method === 'POST') {
+                return await handleAdminRevokeSubscription(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/plans' && method === 'GET') {
+                return await handleAdminGetPlans(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/plans' && (method === 'PUT' || method === 'POST')) {
+                return await handleAdminUpdatePlans(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/audit-logs' && method === 'GET') {
+                return await handleAdminAuditLogs(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/cron/trigger-expiry' && method === 'POST') {
+                return await handleAdminTriggerExpiry(request, env, firestore, allowOrigin);
+            }
+            // Not found
+            return new Response(JSON.stringify({
+                success: false,
+                error: {
+                    code: 'NOT_FOUND',
+                    message: `Route ${method} ${path} not found on ryubreed-subscription-api`,
+                },
+            }), {
+                status: 404,
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(allowOrigin ? { 'Access-Control-Allow-Origin': allowOrigin } : {}),
+                },
+            });
+        }
+        catch (err) {
+            return errorResponse(err, allowOrigin);
+        }
+    },
+    async scheduled(event, env, ctx) {
+        console.log(`[Cron Trigger] Hourly subscription expiry & reminder run started at ${new Date().toISOString()}`);
+        const firestore = new FirestoreClient(env);
+        const expiryService = new ExpiryService(env, firestore);
+        ctx.waitUntil(expiryService
+            .processDailyExpirations()
+            .then((result) => {
+            console.log(`[Cron Trigger] Complete. Processed: ${result.processed}, Expired: ${result.expired}, Notifications Sent: ${result.notificationsSent}`);
+        })
+            .catch((err) => {
+            console.error('[Cron Trigger Error] Failed hourly processing:', err);
+        }));
+    },
 };
+export { SubscriptionService, TrialService, PaymentService, ExpiryService, AdminService, AnalyticsService, FirestoreClient, SUBSCRIPTION_PLANS, DEFAULT_TRIAL_DAYS, timingSafeEqualBytes, timingSafeEqualStrings, hexToBytes, verifySignatureConstantTime, rateLimitKeys, };

@@ -56,7 +56,7 @@ export function jsonResponse(
   if (allowOriginHeader) {
     headers['Access-Control-Allow-Origin'] = allowOriginHeader;
     headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS';
-    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Requested-With, X-Admin-Api-Key';
+    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Requested-With, X-Admin-Api-Key, Idempotency-Key';
     headers['Vary'] = 'Origin';
   }
 

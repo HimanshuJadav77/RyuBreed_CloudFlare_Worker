@@ -1,7 +1,18 @@
-import { Env } from './config';
+import { Env, SUBSCRIPTION_PLANS, DEFAULT_TRIAL_DAYS } from './config';
 import { FirestoreClient } from './firebase/firestore';
+import { SubscriptionService } from './subscription/subscription-service';
+import { TrialService } from './subscription/trial-service';
+import {
+  PaymentService,
+  timingSafeEqualBytes,
+  timingSafeEqualStrings,
+  hexToBytes,
+  verifySignatureConstantTime,
+} from './subscription/payment-service';
 import { ExpiryService } from './subscription/expiry-service';
-import { handleCors, resolveCorsOrigin, jsonResponse, errorResponse } from './utils/response';
+import { AdminService } from './admin/admin-service';
+import { AnalyticsService } from './admin/analytics-service';
+import { handleCors, resolveCorsOrigin, errorResponse } from './utils/response';
 import { handleHealth, handlePlans } from './routes/public-routes';
 import {
   handleSubscriptionStatus,
@@ -17,11 +28,13 @@ import {
   handleAdminSubscriptions,
   handleAdminSubscriptionDetails,
   handleAdminGrantTrial,
+  handleAdminActivateSubscription,
   handleAdminExtendSubscription,
   handleAdminRevokeSubscription,
   handleAdminAuditLogs,
   handleAdminGetPlans,
   handleAdminUpdatePlans,
+  handleAdminTriggerExpiry,
 } from './routes/admin-routes';
 import { createRateLimiter, rateLimitKeys } from './utils/rate-limiter';
 
@@ -58,7 +71,7 @@ export default {
     const method = request.method.toUpperCase();
 
     // 3. Request Body Size Enforcement (1MB max payload to prevent DoS)
-    const MAX_BODY_SIZE = 1024 * 1024; // 1MB
+    const MAX_BODY_SIZE = 1024 * 1024;
     const contentLength = request.headers.get('content-length');
     if (contentLength && parseInt(contentLength, 10) > MAX_BODY_SIZE) {
       return new Response(
@@ -79,20 +92,16 @@ export default {
       );
     }
 
-    // 4. Apply rate limiting based on route category
-    const rateLimiter = createRateLimiter(env);
+    // 4. Category-specific rate limiting
     let rateLimitResult: { allowed: boolean; headers: Record<string, string>; retryAfter?: number };
-    
     if (path.startsWith('/admin/')) {
-      rateLimitResult = await rateLimiter(request, rateLimitKeys.byUserId);
+      rateLimitResult = await createRateLimiter(env, 'admin')(request, rateLimitKeys.byUserId);
     } else if (path === '/subscription/webhook') {
-      rateLimitResult = await rateLimiter(request, rateLimitKeys.byIp);
-    } else if (path.startsWith('/subscription/')) {
-      // For subscription routes, try to get instituteId from auth
-      rateLimitResult = await rateLimiter(request, rateLimitKeys.byUserId);
+      rateLimitResult = await createRateLimiter(env, 'subscription')(request, rateLimitKeys.byIp);
+    } else if (path.startsWith('/subscription/') && path !== '/subscription/plans') {
+      rateLimitResult = await createRateLimiter(env, 'subscription')(request, rateLimitKeys.byUserId);
     } else {
-      // Public routes (health, plans)
-      rateLimitResult = await rateLimiter(request, rateLimitKeys.byIp);
+      rateLimitResult = await createRateLimiter(env, 'public')(request, rateLimitKeys.byIp);
     }
 
     if (!rateLimitResult.allowed) {
@@ -122,34 +131,33 @@ export default {
 
       // Public routes
       if (path === '/health' && method === 'GET') {
-        return await handleHealth(firestore, allowOrigin || '*');
+        return await handleHealth(firestore, allowOrigin);
       }
       if (path === '/subscription/plans' && method === 'GET') {
-        return await handlePlans(firestore, allowOrigin || '*');
+        return await handlePlans(firestore, allowOrigin);
       }
 
       // Subscription authenticated routes
       if (path === '/subscription/status' && method === 'GET') {
-        return await handleSubscriptionStatus(request, env, firestore, allowOrigin || '*');
+        return await handleSubscriptionStatus(request, env, firestore, allowOrigin);
       }
       if (path === '/subscription/start-trial' && method === 'POST') {
-        return await handleStartTrial(request, env, firestore, allowOrigin || '*');
+        return await handleStartTrial(request, env, firestore, allowOrigin);
       }
       if (path === '/subscription/refresh' && method === 'POST') {
-        return await handleRefreshSubscription(request, env, firestore, allowOrigin || '*');
+        return await handleRefreshSubscription(request, env, firestore, allowOrigin);
       }
       if (path === '/subscription/create-order' && method === 'POST') {
-        return await handleCreateOrder(request, env, firestore, allowOrigin || '*');
+        return await handleCreateOrder(request, env, firestore, allowOrigin);
       }
       if (path === '/subscription/verify-payment' && method === 'POST') {
-        return await handleVerifyPayment(request, env, firestore, allowOrigin || '*');
+        return await handleVerifyPayment(request, env, firestore, allowOrigin);
       }
       if (path === '/subscription/webhook' && method === 'POST') {
-        return await handleRazorpayWebhook(request, env, firestore, allowOrigin || '*');
+        return await handleRazorpayWebhook(request, env, firestore, allowOrigin);
       }
 
-      // Admin routes (Primary human UI is dedicated Node.js Dashboard)
-      // GET /admin redirects directly to the configured ADMIN_DASHBOARD_URL
+      // Admin redirect
       if (path === '/admin' && method === 'GET') {
         const redirectUrl =
           env.ADMIN_DASHBOARD_URL && env.ADMIN_DASHBOARD_URL.trim().length > 0
@@ -158,41 +166,43 @@ export default {
         return Response.redirect(redirectUrl, 302);
       }
 
+      // Admin API routes
       if (path === '/admin/analytics' && method === 'GET') {
-        return await handleAdminAnalytics(request, env, firestore, allowOrigin || '*');
+        return await handleAdminAnalytics(request, env, firestore, allowOrigin);
       }
       if (path === '/admin/institutes' && method === 'GET') {
-        return await handleAdminInstitutes(request, env, firestore, allowOrigin || '*');
+        return await handleAdminInstitutes(request, env, firestore, allowOrigin);
       }
       if (path === '/admin/subscriptions' && method === 'GET') {
-        return await handleAdminSubscriptions(request, env, firestore, allowOrigin || '*');
+        return await handleAdminSubscriptions(request, env, firestore, allowOrigin);
       }
       if (path.startsWith('/admin/subscriptions/') && method === 'GET') {
         const id = path.substring('/admin/subscriptions/'.length);
-        return await handleAdminSubscriptionDetails(request, id, env, firestore, allowOrigin || '*');
+        return await handleAdminSubscriptionDetails(request, id, env, firestore, allowOrigin);
       }
       if (path === '/admin/trials/grant' && method === 'POST') {
-        return await handleAdminGrantTrial(request, env, firestore, allowOrigin || '*');
+        return await handleAdminGrantTrial(request, env, firestore, allowOrigin);
+      }
+      if (path === '/admin/subscriptions/activate' && method === 'POST') {
+        return await handleAdminActivateSubscription(request, env, firestore, allowOrigin);
       }
       if (path === '/admin/subscriptions/extend' && method === 'POST') {
-        return await handleAdminExtendSubscription(request, env, firestore, allowOrigin || '*');
+        return await handleAdminExtendSubscription(request, env, firestore, allowOrigin);
       }
       if (path === '/admin/subscriptions/revoke' && method === 'POST') {
-        return await handleAdminRevokeSubscription(request, env, firestore, allowOrigin || '*');
+        return await handleAdminRevokeSubscription(request, env, firestore, allowOrigin);
       }
       if (path === '/admin/plans' && method === 'GET') {
-        return await handleAdminGetPlans(request, env, firestore, allowOrigin || '*');
+        return await handleAdminGetPlans(request, env, firestore, allowOrigin);
       }
       if (path === '/admin/plans' && (method === 'PUT' || method === 'POST')) {
-        return await handleAdminUpdatePlans(request, env, firestore, allowOrigin || '*');
+        return await handleAdminUpdatePlans(request, env, firestore, allowOrigin);
       }
       if (path === '/admin/audit-logs' && method === 'GET') {
-        return await handleAdminAuditLogs(request, env, firestore, allowOrigin || '*');
+        return await handleAdminAuditLogs(request, env, firestore, allowOrigin);
       }
       if (path === '/admin/cron/trigger-expiry' && method === 'POST') {
-        const adminService = new ExpiryService(env, firestore);
-        const result = await adminService.processDailyExpirations();
-        return jsonResponse({ success: true, result }, 200, allowOrigin || '*');
+        return await handleAdminTriggerExpiry(request, env, firestore, allowOrigin);
       }
 
       // Not found
@@ -235,4 +245,21 @@ export default {
         })
     );
   },
+};
+
+export {
+  SubscriptionService,
+  TrialService,
+  PaymentService,
+  ExpiryService,
+  AdminService,
+  AnalyticsService,
+  FirestoreClient,
+  SUBSCRIPTION_PLANS,
+  DEFAULT_TRIAL_DAYS,
+  timingSafeEqualBytes,
+  timingSafeEqualStrings,
+  hexToBytes,
+  verifySignatureConstantTime,
+  rateLimitKeys,
 };

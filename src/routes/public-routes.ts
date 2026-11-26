@@ -1,9 +1,9 @@
-import { SUBSCRIPTION_PLANS } from '../config';
 import { FirestoreClient } from '../firebase/firestore';
+import { resolveDynamicPlans } from '../subscription/plans';
 import { jsonResponse } from '../utils/response';
 import { nowIso } from '../utils/dates';
 
-export async function handleHealth(firestore?: FirestoreClient, origin = '*'): Promise<Response> {
+export async function handleHealth(firestore?: FirestoreClient, origin: string | null = null): Promise<Response> {
   let firestoreHealth: { healthy: boolean; latencyMs?: number; error?: string } = { healthy: true, latencyMs: 0 };
   if (firestore) {
     firestoreHealth = await firestore.checkHealth();
@@ -29,18 +29,8 @@ export async function handleHealth(firestore?: FirestoreClient, origin = '*'): P
   );
 }
 
-export async function handlePlans(firestore?: FirestoreClient, origin = '*'): Promise<Response> {
-  let plans = SUBSCRIPTION_PLANS;
-  if (firestore) {
-    try {
-      const doc = await firestore.getDocument<{ plans?: any[] }>('system_config/plans');
-      if (doc && Array.isArray(doc.plans) && doc.plans.length > 0) {
-        plans = doc.plans as any;
-      }
-    } catch {
-      // Fallback to static SUBSCRIPTION_PLANS on read error
-    }
-  }
+export async function handlePlans(firestore?: FirestoreClient, origin: string | null = null): Promise<Response> {
+  const plans = await resolveDynamicPlans(firestore);
 
   return jsonResponse(
     {

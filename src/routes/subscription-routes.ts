@@ -43,7 +43,7 @@ export async function handleSubscriptionStatus(
   request: Request,
   env: Env,
   firestore: FirestoreClient,
-  origin = '*'
+  origin: string | null = null
 ): Promise<Response> {
   const url = new URL(request.url);
   const queryInstId = url.searchParams.get('instituteId') || undefined;
@@ -58,7 +58,7 @@ export async function handleStartTrial(
   request: Request,
   env: Env,
   firestore: FirestoreClient,
-  origin = '*'
+  origin: string | null = null
 ): Promise<Response> {
   const body = await parseJsonBody(request);
   const { user, instituteId } = await authenticateRequest(
@@ -76,7 +76,7 @@ export async function handleRefreshSubscription(
   request: Request,
   env: Env,
   firestore: FirestoreClient,
-  origin = '*'
+  origin: string | null = null
 ): Promise<Response> {
   const url = new URL(request.url);
   const queryInstId = url.searchParams.get('instituteId') || undefined;
@@ -91,7 +91,7 @@ export async function handleCreateOrder(
   request: Request,
   env: Env,
   firestore: FirestoreClient,
-  origin = '*'
+  origin: string | null = null
 ): Promise<Response> {
   const body = await parseJsonBody(request);
   const { user, instituteId } = await authenticateRequest(
@@ -112,7 +112,7 @@ export async function handleVerifyPayment(
   request: Request,
   env: Env,
   firestore: FirestoreClient,
-  origin = '*'
+  origin: string | null = null
 ): Promise<Response> {
   const body = await parseJsonBody(request);
   const { user, instituteId } = await authenticateRequest(
@@ -145,7 +145,7 @@ export async function handleRazorpayWebhook(
   request: Request,
   env: Env,
   firestore: FirestoreClient,
-  origin = '*'
+  origin: string | null = null
 ): Promise<Response> {
   const signatureHeader =
     request.headers.get('X-Razorpay-Signature') ||

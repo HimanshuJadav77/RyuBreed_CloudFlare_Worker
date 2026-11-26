@@ -5,9 +5,12 @@ import worker, {
   SubscriptionService,
   TrialService,
   PaymentService,
+  AdminService,
   timingSafeEqualBytes,
+  timingSafeEqualStrings,
   hexToBytes,
   verifySignatureConstantTime,
+  rateLimitKeys,
 } from '../worker.js';
 
 const mockEnv = {
@@ -901,3 +904,165 @@ test('REG-IMPL-02: verifySignatureConstantTime verifies HMAC-SHA256 signature wi
 
 
 
+
+// --------------------------------------------------------------------------
+// Step 1 Regression & Security Proofs
+// --------------------------------------------------------------------------
+test('POST /admin/subscriptions/activate activates plan atomically across subscription, institute, license, and audit log', async () => {
+  const keyPair = await crypto.subtle.generateKey(
+    { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+    true,
+    ['sign', 'verify']
+  );
+  const b64 = Buffer.from(await crypto.subtle.exportKey('pkcs8', keyPair.privateKey)).toString('base64');
+  const validPem = `-----BEGIN PRIVATE KEY-----\n${b64}\n-----END PRIVATE KEY-----`;
+
+  let committedBatch = null;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    const urlStr = typeof url === 'string' ? url : url.url;
+    if (urlStr.includes('oauth2.googleapis.com')) {
+      return new Response(JSON.stringify({ access_token: 'mock_token', expires_in: 3600 }), { status: 200 });
+    }
+    if (urlStr.includes('system_config/plans') || urlStr.includes('system_config%2Fplans')) {
+      return new Response(JSON.stringify({
+        fields: {
+          plans: {
+            arrayValue: {
+              values: [{
+                mapValue: {
+                  fields: {
+                    id: { stringValue: 'smart199' },
+                    name: { stringValue: 'Smart Dynamic' },
+                    priceINR: { integerValue: '2' },
+                    annualPriceINR: { integerValue: '4' },
+                    durationDays: { integerValue: '30' },
+                  },
+                },
+              }],
+            },
+          },
+        },
+      }), { status: 200 });
+    }
+    if (urlStr.includes('/documents/institutes/inst_act_1') && (!options.method || options.method === 'GET')) {
+      return new Response(JSON.stringify({
+        name: 'projects/test-project-id/databases/(default)/documents/institutes/inst_act_1',
+        fields: { name: { stringValue: 'Test Academy' }, subscriptionStatus: { stringValue: 'expired' } },
+      }), { status: 200 });
+    }
+    if (urlStr.includes(':commit')) {
+      committedBatch = JSON.parse(options.body);
+      return new Response(JSON.stringify({ writeResults: [] }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ error: { code: 404 } }), { status: 404 });
+  };
+
+  try {
+    const req = new Request('https://api.ryubreed.com/admin/subscriptions/activate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Api-Key': 'admin_secret_key_123' },
+      body: JSON.stringify({ instituteId: 'inst_act_1', planTier: 'smart199', durationMonths: 12, reason: 'Manual grant' }),
+    });
+    const res = await worker.fetch(req, { ...mockEnv, FIREBASE_PRIVATE_KEY: validPem, ADMIN_API_KEY: 'admin_secret_key_123' }, {});
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.success, true);
+    assert.equal(json.data.planId, 'smart199');
+    assert.equal(json.data.planName, 'Smart Dynamic');
+    assert.equal(json.data.status, 'active');
+    assert.ok(committedBatch && committedBatch.writes.length === 4);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Revoke updates active subscription doc & Grant Trial clears stale activeSubscriptionId', async () => {
+  const store = new Map([
+    ['institutes/inst_rev_1', { id: 'inst_rev_1', subscriptionStatus: 'active', activeSubscriptionId: 'sub_old_1', planTier: 'smart199' }],
+    ['subscriptions/sub_old_1', { id: 'sub_old_1', instituteId: 'inst_rev_1', planId: 'smart199', status: 'active', startAt: new Date(Date.now() - 86400000).toISOString(), endAt: new Date(Date.now() + 86400000 * 20).toISOString() }],
+  ]);
+  const mockDb = {
+    getDocument: async (p) => store.has(p) ? JSON.parse(JSON.stringify(store.get(p))) : null,
+    setDocument: async (p, d) => { store.set(p, { ...(store.get(p) || {}), ...d }); return store.get(p); },
+    commitBatchWrites: async (writes) => {
+      for (const w of writes) {
+        if (w.update) {
+          const p = w.update.name.replace(/^projects\/[^/]+\/databases\/\(default\)\/documents\//, '');
+          store.set(p, { ...(store.get(p) || {}), ...w.update.fields });
+        }
+      }
+    },
+  };
+
+  const trialService = new TrialService(mockDb);
+  const subService = new SubscriptionService(mockDb);
+
+  await trialService.revokeSubscription('inst_rev_1', 'Chargeback', 'admin_1');
+  const revokedStatus = await subService.getSubscriptionStatus('inst_rev_1');
+  assert.equal(revokedStatus.status, 'revoked', 'Revoked active subscription must NOT fall back to old active subscription doc');
+  assert.equal(revokedStatus.isValid, false);
+
+  // Now grant trial and confirm old activeSubscriptionId is cleared so status reflects the new trial
+  await trialService.grantAdminTrial('inst_rev_1', 14, 'Pilot extension', 'admin_1');
+  const trialStatus = await subService.getSubscriptionStatus('inst_rev_1');
+  assert.equal(trialStatus.status, 'trial');
+  assert.equal(trialStatus.isValid, true);
+  assert.equal(trialStatus.remainingDays >= 13, true);
+});
+
+test('PaymentService records expected annual amount & processWebhook honors dynamic plans + creates subscription', async () => {
+  const store = new Map([
+    ['system_config/plans', { plans: [{ id: 'core99', name: 'Core Promo', priceINR: 1, annualPriceINR: 3, durationDays: 30, features: ['Dynamic Feature'] }] }],
+    ['institutes/inst_dyn_1', { id: 'inst_dyn_1', name: 'Dynamic Academy', subscriptionStatus: 'expired' }],
+    ['institutes/inst_dyn_1/subscription_orders/order_ann_1', { orderId: 'order_ann_1', planId: 'core99', amount: 3, isAnnual: true }],
+  ]);
+  const mockDb = {
+    getDocument: async (p) => store.has(p) ? JSON.parse(JSON.stringify(store.get(p))) : null,
+    setDocument: async (p, d) => { store.set(p, { ...(store.get(p) || {}), ...d }); return store.get(p); },
+    commitBatchWrites: async (writes) => {
+      for (const w of writes) {
+        if (w.update) {
+          const p = w.update.name.replace(/^projects\/[^/]+\/databases\/\(default\)\/documents\//, '');
+          store.set(p, { ...(store.get(p) || {}), ...w.update.fields });
+        }
+      }
+    },
+  };
+
+  const paymentService = new PaymentService(configuredEnv, mockDb);
+  const sig = crypto.createHmac('sha256', configuredEnv.RAZORPAY_KEY_SECRET).update('order_ann_1|pay_ann_1').digest('hex');
+  const ver = await paymentService.verifyPayment({
+    instituteId: 'inst_dyn_1', planId: 'core99', paymentId: 'pay_ann_1', orderId: 'order_ann_1', signature: sig, userUid: 'inst_dyn_1',
+  });
+  assert.equal(ver.success, true);
+  assert.equal(store.get('subscription_payments/pay_ann_1').amount, 3, 'Annual verifyPayment must store annual price ₹3, not monthly ₹1');
+  assert.equal(store.get(`subscriptions/${ver.subscriptionId}`).amount, 3);
+
+  // Webhook activation also honors dynamic plan price & creates subscription record
+  const hookPayload = JSON.stringify({
+    event: 'payment.captured',
+    payload: { payment: { entity: { id: 'pay_wh_dyn', order_id: 'order_wh_dyn', amount: 100, notes: { instituteId: 'inst_dyn_1', planId: 'core99', isAnnual: 'false' } } } },
+  });
+  const hookSig = crypto.createHmac('sha256', configuredEnv.RAZORPAY_WEBHOOK_SECRET).update(hookPayload).digest('hex');
+  await paymentService.processWebhook(hookPayload, hookSig);
+  assert.equal(store.get('subscription_payments/pay_wh_dyn').amount, 1, 'Webhook must record dynamic plan price ₹1');
+  const activeSubId = store.get('institutes/inst_dyn_1').activeSubscriptionId;
+  assert.ok(store.get(`subscriptions/${activeSubId}`), 'Webhook must create subscriptions/{id} doc');
+});
+
+test('Security: POST /admin/cron/trigger-expiry rejects unauthenticated caller & rate limiter separates JWT users', async () => {
+  const unauthRes = await worker.fetch(new Request('https://api.ryubreed.com/admin/cron/trigger-expiry', { method: 'POST' }), mockEnv, {});
+  assert.equal(unauthRes.status, 401, 'Cron trigger endpoint must require admin authentication');
+
+  const mkJwt = (sub) => {
+    const h = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'k1' })).toString('base64url');
+    const p = Buffer.from(JSON.stringify({ sub })).toString('base64url');
+    return `Bearer ${h}.${p}.sig`;
+  };
+  const keyA = rateLimitKeys.byUserId(new Request('https://api.ryubreed.com/subscription/status', { headers: { Authorization: mkJwt('user_alpha') } }));
+  const keyB = rateLimitKeys.byUserId(new Request('https://api.ryubreed.com/subscription/status', { headers: { Authorization: mkJwt('user_beta') } }));
+  assert.equal(keyA, 'uid:user_alpha');
+  assert.equal(keyB, 'uid:user_beta');
+  assert.notEqual(keyA, keyB, 'Distinct JWT users must have isolated rate limit keys');
+});

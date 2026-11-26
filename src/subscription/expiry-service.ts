@@ -63,6 +63,12 @@ export class ExpiryService {
           status: 'expired',
           updatedAt: nowIso(),
         });
+        if (inst.activeSubscriptionId) {
+          await this.firestore.setDocument(`subscriptions/${inst.activeSubscriptionId}`, {
+            status: 'expired',
+            updatedAt: nowIso(),
+          });
+        }
         expired++;
 
         // Send expiry notification with idempotency check

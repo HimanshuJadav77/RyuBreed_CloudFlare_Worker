@@ -2,6 +2,7 @@ import { Env, SUBSCRIPTION_PLANS } from '../config';
 import { FirestoreClient } from '../firebase/firestore';
 import { AppError, ConflictError } from '../utils/errors';
 import { addDays, nowIso, nowUtc } from '../utils/dates';
+import { matchPlanById, resolveDynamicPlans } from './plans';
 
 /**
  * Decodes a 64-character hexadecimal signature string into a 32-byte Uint8Array.
@@ -40,6 +41,21 @@ export function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 /**
+ * Constant-time UTF-8 string comparison to prevent timing side-channels on API keys/secrets.
+ */
+export function timingSafeEqualStrings(a: string, b: string): boolean {
+  const encoder = new TextEncoder();
+  const bufA = encoder.encode(a);
+  const bufB = encoder.encode(b);
+  if (bufA.byteLength !== bufB.byteLength) {
+    // Run dummy comparison of equal length before returning false
+    timingSafeEqualBytes(bufA, bufA);
+    return false;
+  }
+  return timingSafeEqualBytes(bufA, bufB);
+}
+
+/**
  * Validates a Razorpay HMAC-SHA256 hex signature against an expected ArrayBuffer
  * in constant time without timing side-channel leakage.
  */
@@ -71,15 +87,7 @@ export class PaymentService {
   }
 
   async getActivePlans(): Promise<typeof SUBSCRIPTION_PLANS> {
-    try {
-      const doc = await this.firestore.getDocument<{ plans?: any[] }>('system_config/plans');
-      if (doc && Array.isArray(doc.plans) && doc.plans.length > 0) {
-        return doc.plans as any;
-      }
-    } catch {
-      // Fallback to static
-    }
-    return SUBSCRIPTION_PLANS;
+    return (await resolveDynamicPlans(this.firestore)) as typeof SUBSCRIPTION_PLANS;
   }
 
   async createOrder(instituteId: string, planId: string, userUid: string, isAnnual = false) {
@@ -226,21 +234,21 @@ export class PaymentService {
       createdAt: string;
     }>(idempotencyDocPath);
 
-    if (cachedIdempotency?.result) {
-      // Validate that stored parameters match incoming request exactly
+    if (cachedIdempotency) {
+      // Validate that stored parameters match incoming request exactly BEFORE checking result
       if (
         cachedIdempotency.paymentId !== paymentId ||
         cachedIdempotency.orderId !== orderId ||
         cachedIdempotency.instituteId !== instituteId ||
         (cachedIdempotency.planId && cachedIdempotency.planId !== plan.id)
       ) {
-        throw new AppError(
-          'Idempotency conflict: Reuse of existing idempotency key with mismatched payment parameters detected',
-          409,
-          'IDEMPOTENCY_CONFLICT'
+        throw new ConflictError(
+          'Idempotency key reuse detected with mismatched payment parameters'
         );
       }
-      return cachedIdempotency.result;
+      if (cachedIdempotency.result) {
+        return cachedIdempotency.result;
+      }
     }
 
     // Verify plan & price binding against recorded order if present
@@ -312,7 +320,8 @@ export class PaymentService {
               orderId,
               razorpayPaymentId: paymentId,
               planId: plan.id,
-              amount: plan.priceINR,
+              amount: expectedPriceINR,
+              isAnnual: isAnnualOrder,
               currency: 'INR',
               status: 'captured',
               subscriptionId,
@@ -329,7 +338,8 @@ export class PaymentService {
               instituteId,
               planId: plan.id,
               planName: plan.name,
-              amount: plan.priceINR,
+              amount: expectedPriceINR,
+              isAnnual: isAnnualOrder,
               currency: 'INR',
               status: 'active',
               startAt: startAt.toISOString(),
@@ -484,9 +494,24 @@ export class PaymentService {
       if (paymentId && orderId && instituteId) {
         const existingPayment = await this.firestore.getDocument(`subscription_payments/${paymentId}`);
         if (!existingPayment) {
-          const plan = SUBSCRIPTION_PLANS.find((p) => p.id === planId) || SUBSCRIPTION_PLANS[0];
+          const plans = await this.getActivePlans();
+          const plan = matchPlanById(plans, planId);
+          const orderDoc = await this.firestore.getDocument<{
+            isAnnual?: boolean;
+            amount?: number;
+          }>(`institutes/${instituteId}/subscription_orders/${orderId}`);
+          const isAnnualOrder =
+            Boolean(orderDoc?.isAnnual) ||
+            paymentEntity?.notes?.isAnnual === 'true' ||
+            orderEntity?.notes?.isAnnual === 'true';
+          const effectivePriceINR = orderDoc?.amount ??
+            (typeof paymentEntity?.amount === 'number' && paymentEntity.amount > 0
+              ? Math.round(paymentEntity.amount / 100)
+              : (isAnnualOrder ? (plan.annualPriceINR || plan.priceINR * 12) : plan.priceINR));
+          const durationDays = isAnnualOrder ? 365 : (plan.durationDays || 30);
+
           const startAt = nowUtc();
-          const endAt = addDays(startAt, plan.durationDays);
+          const endAt = addDays(startAt, durationDays);
           const subscriptionId = `sub_${instituteId}_${Date.now()}`;
           const licenseKey = `LIC-PAID-${plan.id.toUpperCase()}-${Date.now().toString().slice(-6)}`;
 
@@ -500,12 +525,37 @@ export class PaymentService {
                   instituteId,
                   orderId,
                   planId: plan.id,
-                  amount: plan.priceINR,
+                  amount: effectivePriceINR,
+                  isAnnual: isAnnualOrder,
                   currency: 'INR',
                   status: 'captured',
+                  subscriptionId,
                   source: 'webhook',
                   verifiedAt: nowIso(),
                   createdAt: nowIso(),
+                },
+              },
+            },
+            {
+              update: {
+                name: `subscriptions/${subscriptionId}`,
+                fields: {
+                  subscriptionId,
+                  instituteId,
+                  planId: plan.id,
+                  planName: plan.name,
+                  amount: effectivePriceINR,
+                  isAnnual: isAnnualOrder,
+                  currency: 'INR',
+                  status: 'active',
+                  startAt: startAt.toISOString(),
+                  endAt: endAt.toISOString(),
+                  source: 'razorpay_webhook',
+                  paymentId,
+                  licenseKey,
+                  createdBy: instituteId,
+                  createdAt: nowIso(),
+                  updatedAt: nowIso(),
                 },
               },
             },

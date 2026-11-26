@@ -1,5 +1,5 @@
 import { FirestoreClient } from '../firebase/firestore';
-import { SUBSCRIPTION_PLANS } from '../config';
+import { matchPlanById, resolveDynamicPlans } from './plans';
 import { isPast, nowIso, remainingDays } from '../utils/dates';
 import { NotFoundError } from '../utils/errors';
 
@@ -8,11 +8,14 @@ export interface AuthoritativeSubscriptionStatus {
   instituteName: string;
   planId: string;
   planName: string;
+  planPriceINR: number;
+  annualPriceINR: number;
   status: 'trial' | 'active' | 'expired' | 'revoked' | 'pending' | 'cancelled';
   isTrial: boolean;
   isValid: boolean;
   startAt: string | null;
   endAt: string | null;
+  validUntil: string | null;
   remainingDays: number;
   trialEligible: boolean;
   trialUsed: boolean;
@@ -128,24 +131,30 @@ export class SubscriptionService {
       remaining = 0;
     }
 
-    const matchedPlan = SUBSCRIPTION_PLANS.find((p) => p.id === planId) || SUBSCRIPTION_PLANS[0];
-    const planName = status === 'trial' ? '7-Day Free Trial (Smart)' : matchedPlan.name;
+    const plans = await resolveDynamicPlans(this.firestore);
+    const matchedPlan = matchPlanById(plans, planId);
+    const planName = status === 'trial'
+      ? `7-Day Free Trial (${matchedPlan.name})`
+      : matchedPlan.name;
 
     return {
       instituteId,
       instituteName: institute.name || 'RyuBreed Institute',
-      planId,
+      planId: matchedPlan.id,
       planName,
+      planPriceINR: matchedPlan.priceINR,
+      annualPriceINR: matchedPlan.annualPriceINR || matchedPlan.priceINR * 12,
       status,
       isTrial: status === 'trial',
       isValid,
       startAt,
       endAt,
+      validUntil: endAt,
       remainingDays: remaining,
       trialEligible: !trialUsed,
       trialUsed,
       licenseKey,
-      features: matchedPlan.features,
+      features: matchedPlan.features || [],
       serverTimestamp: Date.now(),
     };
   }
