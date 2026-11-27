@@ -1,39 +1,199 @@
 // AUTO-GENERATED FROM src/**/*.ts via `npm run build` — DO NOT EDIT DIRECTLY
 
 // === src/config.ts ===
+const SCREEN_KEYS = [
+    'dashboard',
+    'students',
+    'batches',
+    'attendance',
+    'fees',
+    'academics',
+    'notices',
+    'reports',
+    'staff',
+    'scheduling',
+    'settings',
+];
+const FEATURE_KEYS = [
+    'cloudSync',
+    'multiDevice',
+    'feeStructures',
+    'pdfReceipts',
+    'homework',
+    'tests',
+    'studyMaterials',
+    'lessonPlans',
+    'whatsappReports',
+    'advancedPdfReports',
+    'studentIdCards',
+    'meritCertificates',
+];
+const DEFAULT_TRIAL_DAYS = 7;
+const DEFAULT_DAILY_BACKUP_RESTORE_LIMIT = 3;
+/**
+ * Restricted entitlement profile applied whenever an institute is unsubscribed,
+ * expired, revoked, or cancelled. Never grants a permanent free plan.
+ */
+const RESTRICTED_ENTITLEMENTS = {
+    quotas: {
+        maxStudents: 0,
+        maxBatches: 0,
+        maxStaff: 0,
+        dailyBackupRestoreLimit: 0,
+    },
+    screenPermissions: {
+        dashboard: 'read_only',
+        students: 'read_only',
+        batches: 'read_only',
+        attendance: 'read_only',
+        fees: 'read_only',
+        academics: 'locked',
+        notices: 'locked',
+        reports: 'locked',
+        staff: 'locked',
+        scheduling: 'locked',
+        settings: 'full',
+    },
+    featurePermissions: {
+        cloudSync: 'locked',
+        multiDevice: 'locked',
+        feeStructures: 'locked',
+        pdfReceipts: 'locked',
+        homework: 'locked',
+        tests: 'locked',
+        studyMaterials: 'locked',
+        lessonPlans: 'locked',
+        whatsappReports: 'locked',
+        advancedPdfReports: 'locked',
+        studentIdCards: 'locked',
+        meritCertificates: 'locked',
+    },
+};
+/**
+ * Initial database seed catalog used ONLY when Firestore `system_config/plans`
+ * has not been initialized yet. Runtime authorization and pricing always read
+ * dynamically from the resolved plan object rather than hardcoded tier checks.
+ */
 const SUBSCRIPTION_PLANS = [
     {
         id: 'core99',
+        version: 1,
         name: 'Core Plan',
+        description: 'Essential cloud operations for growing coaching institutes',
+        price: 99,
+        annualPrice: 948,
         priceINR: 99,
         annualPriceINR: 948,
+        currency: 'INR',
+        currencySymbol: '₹',
         durationDays: 30,
+        isActive: true,
+        archived: false,
+        isTrialDefault: false,
+        displayOrder: 1,
+        badgeText: 'STARTER',
+        quotas: {
+            maxStudents: 150,
+            maxBatches: 10,
+            maxStaff: 5,
+            dailyBackupRestoreLimit: DEFAULT_DAILY_BACKUP_RESTORE_LIMIT,
+        },
         features: [
             'Up to 150 Students',
             'Up to 10 Batches',
             'Up to 5 Staff Members',
             'Attendance & Fee Tracking',
             'Cloud Sync & Multi-Device Access',
-            'Basic PDF Receipts'
-        ]
+            'Basic PDF Receipts',
+        ],
+        screenPermissions: {
+            dashboard: 'full',
+            students: 'full',
+            batches: 'full',
+            attendance: 'full',
+            fees: 'full',
+            academics: 'locked',
+            notices: 'full',
+            reports: 'read_only',
+            staff: 'full',
+            scheduling: 'full',
+            settings: 'full',
+        },
+        featurePermissions: {
+            cloudSync: 'full',
+            multiDevice: 'full',
+            feeStructures: 'full',
+            pdfReceipts: 'full',
+            homework: 'locked',
+            tests: 'locked',
+            studyMaterials: 'locked',
+            lessonPlans: 'locked',
+            whatsappReports: 'locked',
+            advancedPdfReports: 'locked',
+            studentIdCards: 'locked',
+            meritCertificates: 'locked',
+        },
     },
     {
         id: 'smart199',
+        version: 1,
         name: 'Smart Plan',
+        description: 'Unlimited scale with full academics, WhatsApp & analytics suite',
+        price: 199,
+        annualPrice: 1908,
         priceINR: 199,
         annualPriceINR: 1908,
+        currency: 'INR',
+        currencySymbol: '₹',
         durationDays: 30,
+        isActive: true,
+        archived: false,
+        isTrialDefault: true,
+        displayOrder: 2,
+        badgeText: 'POPULAR',
+        quotas: {
+            maxStudents: -1,
+            maxBatches: -1,
+            maxStaff: -1,
+            dailyBackupRestoreLimit: DEFAULT_DAILY_BACKUP_RESTORE_LIMIT,
+        },
         features: [
             'Unlimited Students, Batches & Staff',
             'Full Academics Hub (Homework & Tests)',
             'Study Materials & Lesson Plans',
             'Automated WhatsApp Reports & Queue',
             'Graphical Performance PDF Reports',
-            'Student ID Cards & Merit Certificates'
-        ]
-    }
+            'Student ID Cards & Merit Certificates',
+        ],
+        screenPermissions: {
+            dashboard: 'full',
+            students: 'full',
+            batches: 'full',
+            attendance: 'full',
+            fees: 'full',
+            academics: 'full',
+            notices: 'full',
+            reports: 'full',
+            staff: 'full',
+            scheduling: 'full',
+            settings: 'full',
+        },
+        featurePermissions: {
+            cloudSync: 'full',
+            multiDevice: 'full',
+            feeStructures: 'full',
+            pdfReceipts: 'full',
+            homework: 'full',
+            tests: 'full',
+            studyMaterials: 'full',
+            lessonPlans: 'full',
+            whatsappReports: 'full',
+            advancedPdfReports: 'full',
+            studentIdCards: 'full',
+            meritCertificates: 'full',
+        },
+    },
 ];
-const DEFAULT_TRIAL_DAYS = 7;
 
 // === src/utils/errors.ts ===
 class AppError extends Error {
@@ -621,6 +781,9 @@ function fromFirestoreDoc(doc) {
         res._id = doc.name.split('/').pop();
         res._path = doc.name;
     }
+    if (doc.updateTime) {
+        res._updateTime = doc.updateTime;
+    }
     const fields = doc.fields || {};
     for (const [k, v] of Object.entries(fields)) {
         res[k] = fromFirestoreValue(v);
@@ -1055,53 +1218,594 @@ async function verifyAdminUser(uid, env, firestore) {
 }
 
 // === src/subscription/plans.ts ===
+const CURRENCY_SYMBOLS = {
+    INR: '₹',
+    USD: '$',
+    EUR: '€',
+    GBP: '£',
+    AED: 'AED ',
+    SGD: 'S$',
+};
+function resolveCurrencySymbol(currency, explicitSymbol) {
+    if (explicitSymbol && explicitSymbol.trim().length > 0) {
+        return explicitSymbol.trim();
+    }
+    const code = (currency || 'INR').trim().toUpperCase();
+    return CURRENCY_SYMBOLS[code] || `${code} `;
+}
+function normalizeAccessMode(raw, fallback = 'full') {
+    if (typeof raw !== 'string')
+        return fallback;
+    const v = raw.trim().toLowerCase();
+    if (v === 'full' || v === 'read_only' || v === 'readonly' || v === 'locked') {
+        return v === 'readonly' ? 'read_only' : v;
+    }
+    return fallback;
+}
+function normalizeQuotaNum(raw, fallback) {
+    if (raw === null || raw === undefined)
+        return fallback;
+    const n = Number(raw);
+    if (!Number.isFinite(n))
+        return fallback;
+    if (n < 0 || n >= 999999)
+        return -1; // -1 represents Unlimited
+    return Math.floor(n);
+}
+function buildDefaultPermissions(existingSeed) {
+    if (existingSeed) {
+        return {
+            quotas: { ...existingSeed.quotas },
+            screenPermissions: { ...existingSeed.screenPermissions },
+            featurePermissions: { ...existingSeed.featurePermissions },
+        };
+    }
+    const screenPermissions = {};
+    for (const s of SCREEN_KEYS)
+        screenPermissions[s] = 'full';
+    const featurePermissions = {};
+    for (const f of FEATURE_KEYS)
+        featurePermissions[f] = 'full';
+    return {
+        quotas: {
+            maxStudents: -1,
+            maxBatches: -1,
+            maxStaff: -1,
+            dailyBackupRestoreLimit: DEFAULT_DAILY_BACKUP_RESTORE_LIMIT,
+        },
+        screenPermissions,
+        featurePermissions,
+    };
+}
 /**
- * Resolves subscription plans authoritatively from Firestore `system_config/plans`,
- * falling back to compile-time defaults when unconfigured or offline.
+ * Normalizes any raw plan record (full dynamic record or legacy compact record)
+ * into the canonical DynamicPlanDef schema without introducing hardcoded pricing rules.
  */
-async function resolveDynamicPlans(firestore) {
+function normalizePlanDef(raw, index = 0) {
+    const rawId = String(raw.id || `plan_${index + 1}`).trim();
+    const seedMatch = SUBSCRIPTION_PLANS.find((p) => p.id.toLowerCase() === rawId.toLowerCase());
+    const defaults = buildDefaultPermissions(seedMatch);
+    const currency = String(raw.currency || seedMatch?.currency || 'INR').trim().toUpperCase() || 'INR';
+    const currencySymbol = resolveCurrencySymbol(currency, typeof raw.currencySymbol === 'string' ? raw.currencySymbol : seedMatch?.currencySymbol);
+    const priceNum = Number(raw.price ?? raw.priceINR ?? seedMatch?.price ?? 0);
+    const price = Number.isFinite(priceNum) && priceNum >= 0 ? priceNum : 0;
+    const rawAnnual = Number(raw.annualPrice ?? raw.annualPriceINR ?? seedMatch?.annualPrice ?? price * 12);
+    const annualPrice = Number.isFinite(rawAnnual) && rawAnnual >= 0 ? rawAnnual : price * 12;
+    const durationNum = Number(raw.durationDays ?? seedMatch?.durationDays ?? 30);
+    const durationDays = Number.isFinite(durationNum) && durationNum > 0 ? Math.round(durationNum) : 30;
+    const rawQuotas = (raw.quotas && typeof raw.quotas === 'object'
+        ? raw.quotas
+        : {});
+    const quotas = {
+        maxStudents: normalizeQuotaNum(rawQuotas.maxStudents ?? raw.maxStudents, defaults.quotas.maxStudents),
+        maxBatches: normalizeQuotaNum(rawQuotas.maxBatches ?? raw.maxBatches, defaults.quotas.maxBatches),
+        maxStaff: normalizeQuotaNum(rawQuotas.maxStaff ?? raw.maxStaff, defaults.quotas.maxStaff),
+        dailyBackupRestoreLimit: Math.max(0, normalizeQuotaNum(rawQuotas.dailyBackupRestoreLimit ?? raw.dailyBackupRestoreLimit, defaults.quotas.dailyBackupRestoreLimit)),
+    };
+    if (quotas.dailyBackupRestoreLimit === -1) {
+        quotas.dailyBackupRestoreLimit = DEFAULT_DAILY_BACKUP_RESTORE_LIMIT;
+    }
+    const rawScreenPerms = (raw.screenPermissions && typeof raw.screenPermissions === 'object'
+        ? raw.screenPermissions
+        : {});
+    const screenPermissions = {};
+    for (const key of SCREEN_KEYS) {
+        screenPermissions[key] = normalizeAccessMode(rawScreenPerms[key], defaults.screenPermissions[key]);
+    }
+    const rawFeaturePerms = (raw.featurePermissions && typeof raw.featurePermissions === 'object'
+        ? raw.featurePermissions
+        : {});
+    const featurePermissions = {};
+    for (const key of FEATURE_KEYS) {
+        featurePermissions[key] = normalizeAccessMode(rawFeaturePerms[key], defaults.featurePermissions[key]);
+    }
+    const features = Array.isArray(raw.features)
+        ? raw.features.filter((f) => typeof f === 'string' && f.trim().length > 0).map((f) => f.trim())
+        : seedMatch?.features ?? [];
+    const versionNum = Number(raw.version ?? seedMatch?.version ?? 1);
+    const orderNum = Number(raw.displayOrder ?? seedMatch?.displayOrder ?? index + 1);
+    return {
+        id: rawId,
+        version: Number.isFinite(versionNum) && versionNum >= 1 ? Math.floor(versionNum) : 1,
+        name: String(raw.name || seedMatch?.name || rawId).trim(),
+        description: String(raw.description ?? seedMatch?.description ?? '').trim(),
+        price,
+        annualPrice,
+        priceINR: price,
+        annualPriceINR: annualPrice,
+        currency,
+        currencySymbol,
+        durationDays,
+        isActive: typeof raw.isActive === 'boolean' ? raw.isActive : true,
+        archived: typeof raw.archived === 'boolean' ? raw.archived : false,
+        isTrialDefault: typeof raw.isTrialDefault === 'boolean' ? raw.isTrialDefault : (seedMatch?.isTrialDefault ?? false),
+        displayOrder: Number.isFinite(orderNum) ? Math.floor(orderNum) : index + 1,
+        badgeText: String(raw.badgeText ?? seedMatch?.badgeText ?? '').trim(),
+        quotas,
+        features,
+        screenPermissions,
+        featurePermissions,
+        ...(typeof raw.createdAt === 'string' ? { createdAt: raw.createdAt } : {}),
+        ...(typeof raw.updatedAt === 'string' ? { updatedAt: raw.updatedAt } : {}),
+    };
+}
+async function resolvePlanCatalogDoc(firestore) {
     if (firestore) {
         try {
             const doc = await firestore.getDocument('system_config/plans');
             if (doc && Array.isArray(doc.plans) && doc.plans.length > 0) {
-                return doc.plans;
+                const normalized = doc.plans
+                    .filter((p) => Boolean(p && typeof p === 'object'))
+                    .map((p, idx) => normalizePlanDef(p, idx))
+                    .sort((a, b) => a.displayOrder - b.displayOrder);
+                return {
+                    plans: normalized,
+                    plansVersion: typeof doc.plansVersion === 'number' ? doc.plansVersion : 1,
+                    trialDurationDays: typeof doc.trialDurationDays === 'number' ? doc.trialDurationDays : 7,
+                    updatedAt: doc.updatedAt,
+                    updatedBy: doc.updatedBy,
+                };
             }
         }
         catch {
-            // Fallback to static plans on read failure
+            // Fallback cleanly to initial seed catalog on read error
         }
     }
-    return SUBSCRIPTION_PLANS;
+    return {
+        plans: SUBSCRIPTION_PLANS.map((p, i) => normalizePlanDef(p, i)),
+        plansVersion: 1,
+        trialDurationDays: 7,
+    };
 }
-function matchPlanById(plans, rawPlanId) {
+/**
+ * Resolves subscription plans authoritatively from Firestore `system_config/plans`.
+ * By default filters out archived or inactive plans unless explicitly requested by Admin views.
+ */
+async function resolveDynamicPlans(firestore, options = {}) {
+    const catalog = await resolvePlanCatalogDoc(firestore);
+    return catalog.plans.filter((p) => {
+        if (!options.includeArchived && p.archived)
+            return false;
+        if (!options.includeInactive && !p.isActive)
+            return false;
+        return true;
+    });
+}
+function findPlanById(plans, rawPlanId, options = {}) {
     const normalized = (rawPlanId || '').trim().toLowerCase();
-    const canonicalId = normalized === 'smart299' || normalized === 'smart'
-        ? 'smart199'
-        : (normalized === 'core' ? 'core99' : normalized);
-    return (plans.find((p) => p.id.toLowerCase() === canonicalId) ||
-        SUBSCRIPTION_PLANS.find((p) => p.id.toLowerCase() === canonicalId) ||
-        plans[0] ||
+    if (normalized) {
+        const exact = plans.find((p) => p.id.toLowerCase() === normalized);
+        if (exact && (options.allowInactiveOrArchived || (!exact.archived && exact.isActive))) {
+            return exact;
+        }
+        // Legacy alias matching only when the exact dynamic ID is absent
+        const aliasId = normalized === 'smart299' || normalized === 'smart'
+            ? 'smart199'
+            : normalized === 'core'
+                ? 'core99'
+                : normalized;
+        const aliased = plans.find((p) => p.id.toLowerCase() === aliasId);
+        if (aliased && (options.allowInactiveOrArchived || (!aliased.archived && aliased.isActive))) {
+            return aliased;
+        }
+    }
+    if (options.fallbackFirst) {
+        return plans.find((p) => !p.archived && p.isActive) || plans[0] || null;
+    }
+    return null;
+}
+/**
+ * Backward-compatible helper returning a valid plan match or fallback plan.
+ */
+function matchPlanById(plans, rawPlanId) {
+    return (findPlanById(plans, rawPlanId, { allowInactiveOrArchived: true, fallbackFirst: true }) ||
         SUBSCRIPTION_PLANS[0]);
+}
+/**
+ * Resolves the plan used for automatic 7-day trials dynamically from DB:
+ * Prefers `isTrialDefault === true`, else highest-displayOrder active plan.
+ */
+async function resolveTrialPlan(firestore) {
+    const activePlans = await resolveDynamicPlans(firestore, {
+        includeArchived: false,
+        includeInactive: false,
+    });
+    if (activePlans.length === 0) {
+        return SUBSCRIPTION_PLANS[SUBSCRIPTION_PLANS.length - 1];
+    }
+    const explicit = activePlans.find((p) => p.isTrialDefault);
+    if (explicit)
+        return explicit;
+    const byOrder = [...activePlans].sort((a, b) => b.displayOrder - a.displayOrder);
+    return byOrder[0];
+}
+function sanitizePlanPayload(input, existing, defaultOrder = 1) {
+    const rawId = typeof input.id === 'string' && input.id.trim().length > 0
+        ? input.id.trim()
+        : existing?.id;
+    if (!rawId) {
+        throw new AppError('Plan ID is required', 400, 'INVALID_PLAN_ID');
+    }
+    if (!/^[a-zA-Z0-9_-]{2,64}$/.test(rawId)) {
+        throw new AppError('Plan ID must be 2–64 characters containing only letters, numbers, underscores, or hyphens', 400, 'INVALID_PLAN_ID');
+    }
+    const name = typeof input.name === 'string' ? input.name.trim() : existing?.name || '';
+    if (!name) {
+        throw new AppError('Plan name is required', 400, 'INVALID_PLAN_NAME');
+    }
+    const price = Number(input.price ?? input.priceINR ?? existing?.price);
+    if (!Number.isFinite(price) || price < 1) {
+        throw new AppError(`Plan price for ${name} must be at least 1`, 400, 'INVALID_PLAN_PRICE');
+    }
+    const rawAnnual = input.annualPrice ?? input.annualPriceINR;
+    const parsedAnnual = rawAnnual !== undefined ? Number(rawAnnual) : existing?.annualPrice;
+    const annualPrice = parsedAnnual !== undefined && Number.isFinite(parsedAnnual) && parsedAnnual >= 1
+        ? parsedAnnual
+        : Math.round(price * 12);
+    const durationRaw = input.durationDays ?? existing?.durationDays ?? 30;
+    const durationDays = Number(durationRaw);
+    if (!Number.isFinite(durationDays) || durationDays < 1 || durationDays > 3650) {
+        throw new AppError('Plan durationDays must be between 1 and 3650', 400, 'INVALID_DURATION');
+    }
+    const now = nowIso();
+    const merged = normalizePlanDef({
+        ...existing,
+        ...input,
+        id: rawId,
+        name,
+        price,
+        priceINR: price,
+        annualPrice,
+        annualPriceINR: annualPrice,
+        durationDays: Math.round(durationDays),
+        displayOrder: input.displayOrder ?? existing?.displayOrder ?? defaultOrder,
+        version: existing ? existing.version + 1 : 1,
+        createdAt: existing?.createdAt || now,
+        updatedAt: now,
+    }, defaultOrder - 1);
+    return merged;
+}
+async function persistPlanCatalog(firestore, plans, plansVersion, adminUid, auditAction, auditDetails) {
+    const sorted = [...plans].sort((a, b) => a.displayOrder - b.displayOrder);
+    const now = nowIso();
+    await firestore.setDocument('system_config/plans', {
+        plans: sorted,
+        plansVersion,
+        trialDurationDays: 7,
+        updatedAt: now,
+        updatedBy: adminUid,
+    }, false);
+    await firestore.setDocument(`subscription_audit_logs/${Date.now()}_${auditAction.toLowerCase()}`, {
+        action: auditAction,
+        adminUid,
+        plansVersion,
+        ...auditDetails,
+        timestamp: now,
+    });
+    return {
+        plans: sorted,
+        plansVersion,
+        trialDurationDays: 7,
+        updatedAt: now,
+        updatedBy: adminUid,
+    };
+}
+async function createDynamicPlan(firestore, input, adminUid) {
+    const catalog = await resolvePlanCatalogDoc(firestore);
+    const normalized = sanitizePlanPayload(input, undefined, catalog.plans.length + 1);
+    if (catalog.plans.some((p) => p.id.toLowerCase() === normalized.id.toLowerCase())) {
+        throw new ConflictError(`A subscription plan with ID '${normalized.id}' already exists`);
+    }
+    let plans = [...catalog.plans];
+    if (normalized.isTrialDefault) {
+        plans = plans.map((p) => ({ ...p, isTrialDefault: false }));
+    }
+    plans.push(normalized);
+    const saved = await persistPlanCatalog(firestore, plans, catalog.plansVersion + 1, adminUid, 'PLAN_CREATED', { planId: normalized.id, planName: normalized.name, version: normalized.version });
+    return { plan: normalized, catalog: saved };
+}
+async function updateDynamicPlan(firestore, planId, input, adminUid) {
+    const catalog = await resolvePlanCatalogDoc(firestore);
+    const idx = catalog.plans.findIndex((p) => p.id.toLowerCase() === planId.trim().toLowerCase());
+    if (idx === -1) {
+        throw new NotFoundError(`Subscription plan '${planId}' not found`);
+    }
+    const existing = catalog.plans[idx];
+    const updated = sanitizePlanPayload({ ...input, id: existing.id }, existing, existing.displayOrder);
+    let plans = catalog.plans.map((p, i) => (i === idx ? updated : p));
+    if (updated.isTrialDefault) {
+        plans = plans.map((p) => (p.id === updated.id ? p : { ...p, isTrialDefault: false }));
+    }
+    const saved = await persistPlanCatalog(firestore, plans, catalog.plansVersion + 1, adminUid, 'PLAN_UPDATED', { planId: updated.id, planName: updated.name, version: updated.version });
+    return { plan: updated, catalog: saved };
+}
+async function duplicateDynamicPlan(firestore, sourcePlanId, adminUid, overrides = {}) {
+    const catalog = await resolvePlanCatalogDoc(firestore);
+    const source = catalog.plans.find((p) => p.id.toLowerCase() === sourcePlanId.trim().toLowerCase());
+    if (!source) {
+        throw new NotFoundError(`Source plan '${sourcePlanId}' not found`);
+    }
+    let candidateId = (overrides.id || `${source.id}_copy`).trim();
+    let suffix = 2;
+    while (catalog.plans.some((p) => p.id.toLowerCase() === candidateId.toLowerCase())) {
+        candidateId = `${source.id}_copy_${suffix++}`;
+    }
+    const duplicated = sanitizePlanPayload({
+        ...source,
+        id: candidateId,
+        name: (overrides.name || `${source.name} (Copy)`).trim(),
+        isTrialDefault: false,
+        archived: false,
+        isActive: false,
+        displayOrder: catalog.plans.length + 1,
+    }, undefined, catalog.plans.length + 1);
+    const plans = [...catalog.plans, duplicated];
+    const saved = await persistPlanCatalog(firestore, plans, catalog.plansVersion + 1, adminUid, 'PLAN_DUPLICATED', { sourcePlanId: source.id, newPlanId: duplicated.id });
+    return { plan: duplicated, catalog: saved };
+}
+async function setDynamicPlanStatus(firestore, planId, patch, adminUid) {
+    const catalog = await resolvePlanCatalogDoc(firestore);
+    const idx = catalog.plans.findIndex((p) => p.id.toLowerCase() === planId.trim().toLowerCase());
+    if (idx === -1) {
+        throw new NotFoundError(`Subscription plan '${planId}' not found`);
+    }
+    const target = catalog.plans[idx];
+    const nextArchived = patch.archived !== undefined ? Boolean(patch.archived) : target.archived;
+    const nextActive = nextArchived
+        ? false
+        : (patch.isActive !== undefined ? Boolean(patch.isActive) : target.isActive);
+    // Prevent deactivating/archiving the last remaining active plan
+    const otherActiveCount = catalog.plans.filter((p, i) => i !== idx && p.isActive && !p.archived).length;
+    if ((!nextActive || nextArchived) && otherActiveCount === 0) {
+        throw new AppError('Cannot deactivate or archive the last active subscription plan', 400, 'LAST_ACTIVE_PLAN');
+    }
+    const updated = {
+        ...target,
+        isActive: nextActive,
+        archived: nextArchived,
+        isTrialDefault: nextArchived ? false : target.isTrialDefault,
+        version: target.version + 1,
+        updatedAt: nowIso(),
+    };
+    const plans = catalog.plans.map((p, i) => (i === idx ? updated : p));
+    const saved = await persistPlanCatalog(firestore, plans, catalog.plansVersion + 1, adminUid, nextArchived ? 'PLAN_ARCHIVED' : nextActive ? 'PLAN_ACTIVATED' : 'PLAN_DEACTIVATED', { planId: updated.id, isActive: updated.isActive, archived: updated.archived });
+    return { plan: updated, catalog: saved };
+}
+async function deleteOrArchiveDynamicPlan(firestore, planId, adminUid, options = {}) {
+    const catalog = await resolvePlanCatalogDoc(firestore);
+    const idx = catalog.plans.findIndex((p) => p.id.toLowerCase() === planId.trim().toLowerCase());
+    if (idx === -1) {
+        throw new NotFoundError(`Subscription plan '${planId}' not found`);
+    }
+    const target = catalog.plans[idx];
+    const otherActiveCount = catalog.plans.filter((p, i) => i !== idx && p.isActive && !p.archived).length;
+    if (otherActiveCount === 0) {
+        throw new AppError('Cannot delete or archive the last active subscription plan', 400, 'LAST_ACTIVE_PLAN');
+    }
+    // Check historical/active usage before allowing destructive deletion
+    const [subsUsingPlan, paymentsUsingPlan, instUsingPlan] = await Promise.all([
+        firestore
+            .runQuery('subscriptions', [{ field: 'planId', op: 'EQUAL', value: target.id }], 1)
+            .catch(() => []),
+        firestore
+            .runQuery('subscription_payments', [{ field: 'planId', op: 'EQUAL', value: target.id }], 1)
+            .catch(() => []),
+        firestore
+            .runQuery('institutes', [{ field: 'planTier', op: 'EQUAL', value: target.id }], 1)
+            .catch(() => []),
+    ]);
+    const isReferenced = subsUsingPlan.length > 0 || paymentsUsingPlan.length > 0 || instUsingPlan.length > 0;
+    if (options.archiveOnly || isReferenced) {
+        const { catalog: archivedCatalog } = await setDynamicPlanStatus(firestore, target.id, { archived: true, isActive: false }, adminUid);
+        return { action: 'archived', catalog: archivedCatalog };
+    }
+    const remainingPlans = catalog.plans.filter((_, i) => i !== idx);
+    const saved = await persistPlanCatalog(firestore, remainingPlans, catalog.plansVersion + 1, adminUid, 'PLAN_DELETED', { planId: target.id, planName: target.name });
+    return { action: 'deleted', catalog: saved };
+}
+async function replaceDynamicPlans(firestore, rawPlans, adminUid) {
+    const catalog = await resolvePlanCatalogDoc(firestore);
+    const existingMap = new Map(catalog.plans.map((p) => [p.id.toLowerCase(), p]));
+    const sanitizedPlans = rawPlans.map((raw, idx) => {
+        const obj = (raw && typeof raw === 'object' ? raw : {});
+        const rawId = typeof obj.id === 'string' ? obj.id.trim().toLowerCase() : '';
+        const existing = existingMap.get(rawId);
+        return sanitizePlanPayload(obj, existing, idx + 1);
+    });
+    // Preserve unique IDs
+    const seen = new Set();
+    for (const p of sanitizedPlans) {
+        const key = p.id.toLowerCase();
+        if (seen.has(key)) {
+            throw new AppError(`Duplicate plan ID in payload: ${p.id}`, 400, 'DUPLICATE_PLAN_ID');
+        }
+        seen.add(key);
+    }
+    return persistPlanCatalog(firestore, sanitizedPlans, catalog.plansVersion + 1, adminUid, 'PLANS_UPDATED', { plansCount: sanitizedPlans.length });
+}
+
+// === src/subscription/license-signer.ts ===
+const ED25519_PKCS8_PREFIX = new Uint8Array([
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+    0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+]);
+const ED25519_SPKI_PREFIX = new Uint8Array([
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65,
+    0x70, 0x03, 0x21, 0x00,
+]);
+function toBase64Url(bytes) {
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) {
+        binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function fromBase64Url(b64u) {
+    const normalized = b64u.replace(/-/g, '+').replace(/_/g, '/');
+    const padLen = (4 - (normalized.length % 4)) % 4;
+    const padded = normalized + '='.repeat(padLen);
+    const binary = atob(padded);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+        out[i] = binary.charCodeAt(i);
+    }
+    return out;
+}
+function decodePemOrBase64(raw) {
+    const cleaned = raw
+        .replace(/-----BEGIN [^-]+-----/g, '')
+        .replace(/-----END [^-]+-----/g, '')
+        .replace(/\s+/g, '');
+    return fromBase64Url(cleaned.replace(/\+/g, '-').replace(/\//g, '_'));
+}
+function resolveSigningSeedSource(env) {
+    const secret = env?.LICENSE_SIGNING_SECRET?.trim() ||
+        env?.ADMIN_API_KEY?.trim() ||
+        env?.FIREBASE_PRIVATE_KEY?.slice(0, 64)?.trim();
+    if (secret && secret.length >= 12) {
+        return secret;
+    }
+    return `ryubreed-license-signing-${env?.FIREBASE_PROJECT_ID || 'local'}`;
+}
+async function resolveEd25519SigningKey(env) {
+    const configuredKeyId = env?.LICENSE_SIGNING_KEY_ID?.trim() || 'ed25519-v1';
+    const configuredPriv = env?.LICENSE_SIGNING_PRIVATE_KEY?.trim();
+    if (configuredPriv) {
+        const rawBytes = decodePemOrBase64(configuredPriv);
+        const pkcs8Bytes = rawBytes.length === 32
+            ? (() => {
+                const buf = new Uint8Array(48);
+                buf.set(ED25519_PKCS8_PREFIX, 0);
+                buf.set(rawBytes, 16);
+                return buf;
+            })()
+            : rawBytes;
+        const privateKey = await crypto.subtle.importKey('pkcs8', pkcs8Bytes, 'Ed25519', false, ['sign']);
+        return { privateKey, keyId: configuredKeyId };
+    }
+    const isTestOrDevEnv = !env ||
+        env.ENVIRONMENT === 'test' ||
+        env.ENVIRONMENT === 'development' ||
+        env.FIREBASE_PROJECT_ID === 'test-project-id';
+    if (!isTestOrDevEnv) {
+        throw new Error('SECURITY_CONFIG_ERROR: LICENSE_SIGNING_PRIVATE_KEY is required in production.');
+    }
+    // Deterministic Ed25519 key derivation strictly for local/test environments
+    const seedHash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(resolveSigningSeedSource(env)));
+    const pkcs8 = new Uint8Array(48);
+    pkcs8.set(ED25519_PKCS8_PREFIX, 0);
+    pkcs8.set(new Uint8Array(seedHash), 16);
+    const privateKey = await crypto.subtle.importKey('pkcs8', pkcs8, 'Ed25519', true, ['sign']);
+    // Derive corresponding 32-byte raw public key via JWK export (available on extractable keys)
+    let publicKeyB64;
+    try {
+        const jwk = (await crypto.subtle.exportKey('jwk', privateKey));
+        if (jwk.x) {
+            publicKeyB64 = jwk.x;
+        }
+    }
+    catch {
+        // Some runtimes may not support JWK export; omit optional publicKeyB64
+    }
+    return { privateKey, publicKeyB64, keyId: 'ed25519-dev-v1' };
+}
+async function signLicensePayload(payload, env) {
+    const json = JSON.stringify(payload);
+    const encoder = new TextEncoder();
+    const payloadB64 = toBase64Url(encoder.encode(json));
+    const { privateKey, publicKeyB64, keyId } = await resolveEd25519SigningKey(env);
+    const sigBuffer = await crypto.subtle.sign('Ed25519', privateKey, encoder.encode(payloadB64));
+    return {
+        payloadB64,
+        sigAlg: 'Ed25519',
+        signature: toBase64Url(new Uint8Array(sigBuffer)),
+        keyId,
+        issuedAt: new Date().toISOString(),
+        ...(publicKeyB64 ? { publicKeyB64 } : {}),
+    };
+}
+async function verifySignedLicenseEnvelope(envelope, env, explicitPublicKeyB64) {
+    if (!envelope || !envelope.payloadB64 || !envelope.signature) {
+        return null;
+    }
+    let pubB64 = explicitPublicKeyB64 || envelope.publicKeyB64;
+    if (!pubB64) {
+        const { publicKeyB64 } = await resolveEd25519SigningKey(env);
+        pubB64 = publicKeyB64;
+    }
+    if (!pubB64) {
+        return null;
+    }
+    try {
+        const rawPub = fromBase64Url(pubB64);
+        if (rawPub.length !== 32)
+            return null;
+        const spki = new Uint8Array(44);
+        spki.set(ED25519_SPKI_PREFIX, 0);
+        spki.set(rawPub, 12);
+        const publicKey = await crypto.subtle.importKey('spki', spki, 'Ed25519', false, ['verify']);
+        const sigBytes = fromBase64Url(envelope.signature);
+        const ok = await crypto.subtle.verify('Ed25519', publicKey, sigBytes, new TextEncoder().encode(envelope.payloadB64));
+        if (!ok)
+            return null;
+        const raw = new TextDecoder().decode(fromBase64Url(envelope.payloadB64));
+        return JSON.parse(raw);
+    }
+    catch {
+        return null;
+    }
 }
 
 // === src/subscription/subscription-service.ts ===
 class SubscriptionService {
     firestore;
-    constructor(firestore) {
+    env;
+    constructor(firestore, env) {
         this.firestore = firestore;
+        this.env = env;
     }
     async getSubscriptionStatus(instituteId) {
         const institute = await this.firestore.getDocument(`institutes/${instituteId}`);
         if (!institute) {
             throw new NotFoundError(`Institute with ID ${instituteId} not found`);
         }
-        const trialUsed = institute.trialUsed === true;
-        let status = (institute.subscriptionStatus || 'expired');
-        let planId = institute.planTier || 'core99';
+        let trialUsed = institute.trialUsed === true;
+        let status = (institute.subscriptionStatus || (trialUsed ? 'expired' : 'unsubscribed'));
+        let planId = institute.planTier || '';
         let startAt = null;
         let endAt = null;
         let licenseKey = institute.licenseKey || null;
-        // Check if active subscription record exists
+        let storedPlanSnapshot = null;
+        // Also inspect trial ledger / email claim if available to prevent repeat trial bypass
+        if (!trialUsed) {
+            const trialDoc = await this.firestore
+                .getDocument(`subscription_trials/${instituteId}`)
+                .catch(() => null);
+            if (trialDoc) {
+                trialUsed = true;
+            }
+        }
+        // Check active subscription record
         if (institute.activeSubscriptionId) {
             const sub = await this.firestore.getDocument(`subscriptions/${institute.activeSubscriptionId}`);
             if (sub) {
@@ -1110,15 +1814,26 @@ class SubscriptionService {
                 startAt = sub.startAt || null;
                 endAt = sub.endAt || null;
                 licenseKey = sub.licenseKey || licenseKey;
+                if (sub.planSnapshot && typeof sub.planSnapshot === 'object') {
+                    storedPlanSnapshot = normalizePlanDef(sub.planSnapshot);
+                }
             }
         }
-        else if (status === 'trial' || (!trialUsed && !institute.subscriptionStatus)) {
+        else if (status === 'trial') {
             startAt = institute.trialStartedAt || null;
             endAt = institute.trialEndsAt || null;
-            planId = 'smart199'; // Trials grant full Smart Plan experience
+            if (!planId) {
+                const trialDoc = await this.firestore
+                    .getDocument(`subscription_trials/${instituteId}`)
+                    .catch(() => null);
+                if (trialDoc?.planId)
+                    planId = trialDoc.planId;
+                if (trialDoc?.planSnapshot) {
+                    storedPlanSnapshot = normalizePlanDef(trialDoc.planSnapshot);
+                }
+            }
         }
         // Authoritative server-side expiration validation
-        const now = new Date();
         let remaining = 0;
         let isValid = false;
         if (endAt) {
@@ -1127,7 +1842,6 @@ class SubscriptionService {
             if (isPast(expiryDate)) {
                 if (status === 'trial' || status === 'active') {
                     status = 'expired';
-                    // Immediately mark expired in Firestore to synchronize stale active records
                     await this.firestore.setDocument(`institutes/${instituteId}`, {
                         subscriptionStatus: 'expired',
                         updatedAt: nowIso(),
@@ -1151,28 +1865,104 @@ class SubscriptionService {
             }
         }
         else {
-            if (status !== 'revoked') {
-                status = 'expired';
+            if (status !== 'revoked' && status !== 'unsubscribed') {
+                status = trialUsed ? 'expired' : 'unsubscribed';
             }
             isValid = false;
             remaining = 0;
         }
-        if (status === 'revoked') {
+        if (status === 'revoked' || status === 'cancelled' || status === 'expired' || status === 'unsubscribed') {
             isValid = false;
             remaining = 0;
         }
-        const plans = await resolveDynamicPlans(this.firestore);
-        const matchedPlan = matchPlanById(plans, planId);
-        const planName = status === 'trial'
-            ? `7-Day Free Trial (${matchedPlan.name})`
-            : matchedPlan.name;
+        const catalog = await resolvePlanCatalogDoc(this.firestore);
+        const livePlan = findPlanById(catalog.plans, planId, {
+            allowInactiveOrArchived: true,
+            fallbackFirst: false,
+        }) || storedPlanSnapshot;
+        const nowDate = new Date();
+        const y = nowDate.getUTCFullYear();
+        const m = String(nowDate.getUTCMonth() + 1).padStart(2, '0');
+        const d = String(nowDate.getUTCDate()).padStart(2, '0');
+        const verifiedCalendarDay = `${y}-${m}-${d}`;
+        const nextMidnight = new Date(Date.UTC(y, nowDate.getUTCMonth(), nowDate.getUTCDate() + 1, 0, 0, 0, 0));
+        const nextVerificationAt = nextMidnight.toISOString();
+        const resolvedQuotas = isValid && livePlan
+            ? {
+                ...livePlan.quotas,
+                dailyBackupRestoreLimit: Math.min(livePlan.quotas.dailyBackupRestoreLimit, DEFAULT_DAILY_BACKUP_RESTORE_LIMIT),
+            }
+            : { ...RESTRICTED_ENTITLEMENTS.quotas };
+        const resolvedScreens = isValid && livePlan
+            ? { ...livePlan.screenPermissions }
+            : { ...RESTRICTED_ENTITLEMENTS.screenPermissions };
+        const resolvedFeatures = isValid && livePlan
+            ? { ...livePlan.featurePermissions }
+            : { ...RESTRICTED_ENTITLEMENTS.featurePermissions };
+        // Read-only daily backup/restore quota summary (NEVER increments or consumes a slot!)
+        const backupLimit = isValid && resolvedFeatures.cloudSync === 'full' ? resolvedQuotas.dailyBackupRestoreLimit : 0;
+        const backupUsed = institute.backupOpsDate === verifiedCalendarDay
+            ? Math.max(0, Number(institute.backupOpsCount || 0))
+            : 0;
+        const dailyBackupOps = {
+            dateKey: verifiedCalendarDay,
+            used: backupUsed,
+            limit: backupLimit,
+            remaining: Math.max(0, backupLimit - backupUsed),
+            resetAt: nextVerificationAt,
+        };
+        const effectivePlanId = isValid && livePlan ? livePlan.id : (livePlan?.id || '');
+        const effectivePlanVersion = livePlan?.version ?? 1;
+        const entitlementVersion = `${catalog.plansVersion}.${effectivePlanVersion}`;
+        const planName = isValid && livePlan
+            ? (status === 'trial' ? `7-Day Free Trial (${livePlan.name})` : livePlan.name)
+            : (status === 'revoked'
+                ? 'Subscription Revoked'
+                : (status === 'expired' ? 'Subscription Expired' : 'No Active Plan'));
+        const price = livePlan?.price ?? 0;
+        const annualPrice = livePlan?.annualPrice ?? 0;
+        const currency = livePlan?.currency ?? 'INR';
+        const currencySymbol = livePlan?.currencySymbol ?? '₹';
+        const durationDays = livePlan?.durationDays ?? 30;
+        const features = isValid && livePlan ? livePlan.features : [];
+        const serverTimestamp = Date.now();
+        const verifiedAt = nowDate.toISOString();
+        const canonicalPayload = {
+            instituteId,
+            planId: effectivePlanId,
+            planVersion: effectivePlanVersion,
+            entitlementVersion,
+            planName,
+            status,
+            isTrial: status === 'trial',
+            isValid,
+            startAt,
+            endAt,
+            validUntil: endAt,
+            licenseKey,
+            quotas: resolvedQuotas,
+            screenPermissions: resolvedScreens,
+            featurePermissions: resolvedFeatures,
+            serverTimestamp,
+            verifiedAt,
+            verifiedCalendarDay,
+        };
+        const signedLicense = await signLicensePayload(canonicalPayload, this.env);
         return {
             instituteId,
             instituteName: institute.name || 'RyuBreed Institute',
-            planId: matchedPlan.id,
+            planId: effectivePlanId,
+            planVersion: effectivePlanVersion,
+            entitlementVersion,
             planName,
-            planPriceINR: matchedPlan.priceINR,
-            annualPriceINR: matchedPlan.annualPriceINR || matchedPlan.priceINR * 12,
+            description: livePlan?.description || '',
+            price,
+            annualPrice,
+            planPriceINR: price,
+            annualPriceINR: annualPrice,
+            currency,
+            currencySymbol,
+            durationDays,
             status,
             isTrial: status === 'trial',
             isValid,
@@ -1180,22 +1970,37 @@ class SubscriptionService {
             endAt,
             validUntil: endAt,
             remainingDays: remaining,
-            trialEligible: !trialUsed,
+            trialEligible: !trialUsed && status !== 'active',
             trialUsed,
             licenseKey,
-            features: matchedPlan.features || [],
-            serverTimestamp: Date.now(),
+            quotas: resolvedQuotas,
+            screenPermissions: resolvedScreens,
+            featurePermissions: resolvedFeatures,
+            features,
+            serverTimestamp,
+            verifiedAt,
+            verifiedCalendarDay,
+            nextVerificationAt,
+            dailyBackupOps,
+            signedLicense,
         };
     }
 }
 
 // === src/subscription/trial-service.ts ===
+async function sha256Hex(input) {
+    const bytes = new TextEncoder().encode(input);
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+}
 class TrialService {
     firestore;
     constructor(firestore) {
         this.firestore = firestore;
     }
-    async startAutomaticTrial(instituteId, userUid) {
+    async startAutomaticTrial(instituteId, userUid, userEmail) {
         const institute = await this.firestore.getDocument(`institutes/${instituteId}`);
         if (!institute) {
             throw new NotFoundError(`Institute ${instituteId} not found`);
@@ -1208,12 +2013,31 @@ class TrialService {
         if (institute.subscriptionStatus === 'active') {
             throw new ConflictError('Institute already has an active paid subscription');
         }
+        if (institute.subscriptionStatus === 'revoked') {
+            throw new ForbiddenError('Subscription access has been revoked for this institute');
+        }
+        // Resolve normalized email claim to prevent repeat trials via account deletion/re-registration
+        const rawEmail = (userEmail || institute.email || '').trim().toLowerCase();
+        const emailHash = rawEmail ? await sha256Hex(rawEmail) : null;
+        if (emailHash) {
+            const existingEmailClaim = await this.firestore
+                .getDocument(`trial_claims_email/${emailHash}`)
+                .catch(() => null);
+            if (existingEmailClaim && existingEmailClaim.instituteId !== instituteId) {
+                await this.firestore.setDocument(`institutes/${instituteId}`, {
+                    trialUsed: true,
+                    updatedAt: nowIso(),
+                });
+                throw new ConflictError('Trial has already been consumed for this email address');
+            }
+        }
         // Fast check: if institute record already marks trialUsed
         if (institute.trialUsed === true) {
             if (institute.trialEndsAt && new Date(institute.trialEndsAt).getTime() > Date.now()) {
                 return {
                     success: true,
                     instituteId,
+                    planId: institute.planTier || '',
                     trialEndsAt: institute.trialEndsAt,
                     durationDays: DEFAULT_TRIAL_DAYS,
                     licenseKey: institute.licenseKey || `LIC-TRIAL-${instituteId.substring(0, 8).toUpperCase()}`,
@@ -1230,6 +2054,7 @@ class TrialService {
                 return {
                     success: true,
                     instituteId,
+                    planId: existingTrialDoc.planId || institute.planTier || '',
                     trialEndsAt: existingTrialDoc.endAt,
                     durationDays: DEFAULT_TRIAL_DAYS,
                     licenseKey: existingTrialDoc.licenseKey || institute.licenseKey || `LIC-TRIAL-${instituteId.substring(0, 8).toUpperCase()}`,
@@ -1239,102 +2064,122 @@ class TrialService {
             }
             throw new ConflictError('Trial has already been consumed for this institute');
         }
+        // Resolve dynamic trial plan from database catalog (no hardcoded plan ID)
+        const trialPlan = await resolveTrialPlan(this.firestore);
         const startAt = nowUtc();
         const endAt = addDays(startAt, DEFAULT_TRIAL_DAYS);
         const licenseKey = `LIC-TRIAL-${instituteId.substring(0, 8).toUpperCase()}-${Date.now().toString().slice(-4)}`;
+        const writes = [
+            {
+                currentDocument: { exists: false },
+                update: {
+                    name: `subscription_trials/${instituteId}`,
+                    fields: {
+                        trialId: `trial_${instituteId}`,
+                        instituteId,
+                        planId: trialPlan.id,
+                        planVersion: trialPlan.version,
+                        planSnapshot: trialPlan,
+                        durationDays: DEFAULT_TRIAL_DAYS,
+                        startAt: startAt.toISOString(),
+                        endAt: endAt.toISOString(),
+                        licenseKey,
+                        grantedBy: 'system_automatic',
+                        reason: 'Initial 7-day institute registration trial',
+                        createdAt: nowIso(),
+                    },
+                },
+            },
+            {
+                update: {
+                    name: `institutes/${instituteId}`,
+                    fields: {
+                        trialUsed: true,
+                        trialStartedAt: startAt.toISOString(),
+                        trialEndsAt: endAt.toISOString(),
+                        subscriptionStatus: 'trial',
+                        planTier: trialPlan.id,
+                        licenseKey,
+                        updatedAt: nowIso(),
+                    },
+                    updateMask: [
+                        'trialUsed',
+                        'trialStartedAt',
+                        'trialEndsAt',
+                        'subscriptionStatus',
+                        'planTier',
+                        'licenseKey',
+                        'updatedAt',
+                    ],
+                },
+            },
+            {
+                update: {
+                    name: `institutes/${instituteId}/license/current`,
+                    fields: {
+                        licenseKey,
+                        planId: trialPlan.id,
+                        planVersion: trialPlan.version,
+                        status: 'trial',
+                        isTrial: true,
+                        activatedAt: startAt.toISOString(),
+                        validUntil: endAt.toISOString(),
+                        updatedAt: nowIso(),
+                    },
+                    updateMask: [
+                        'licenseKey',
+                        'planId',
+                        'planVersion',
+                        'status',
+                        'isTrial',
+                        'activatedAt',
+                        'validUntil',
+                        'updatedAt',
+                    ],
+                },
+            },
+            {
+                update: {
+                    name: `subscription_audit_logs/log_${Date.now()}`,
+                    fields: {
+                        action: 'TRIAL_STARTED_AUTOMATIC',
+                        instituteId,
+                        performedBy: userUid,
+                        oldValue: institute.subscriptionStatus || 'none',
+                        newValue: `trial_${trialPlan.id}`,
+                        reason: '7-day automated trial activation',
+                        timestamp: nowIso(),
+                    },
+                },
+            },
+        ];
+        if (emailHash) {
+            writes.push({
+                currentDocument: { exists: false },
+                update: {
+                    name: `trial_claims_email/${emailHash}`,
+                    fields: {
+                        instituteId,
+                        emailHash,
+                        claimedAt: nowIso(),
+                    },
+                },
+            });
+        }
         try {
-            // Concurrency-safe atomic commit with existence precondition on subscription_trials/${instituteId}
-            await this.firestore.commitBatchWrites([
-                {
-                    currentDocument: { exists: false },
-                    update: {
-                        name: `subscription_trials/${instituteId}`,
-                        fields: {
-                            trialId: `trial_${instituteId}`,
-                            instituteId,
-                            durationDays: DEFAULT_TRIAL_DAYS,
-                            startAt: startAt.toISOString(),
-                            endAt: endAt.toISOString(),
-                            licenseKey,
-                            grantedBy: 'system_automatic',
-                            reason: 'Initial 7-day institute registration trial',
-                            createdAt: nowIso(),
-                        },
-                    },
-                },
-                {
-                    update: {
-                        name: `institutes/${instituteId}`,
-                        fields: {
-                            trialUsed: true,
-                            trialStartedAt: startAt.toISOString(),
-                            trialEndsAt: endAt.toISOString(),
-                            subscriptionStatus: 'trial',
-                            planTier: 'smart199',
-                            licenseKey,
-                            updatedAt: nowIso(),
-                        },
-                        updateMask: [
-                            'trialUsed',
-                            'trialStartedAt',
-                            'trialEndsAt',
-                            'subscriptionStatus',
-                            'planTier',
-                            'licenseKey',
-                            'updatedAt',
-                        ],
-                    },
-                },
-                {
-                    update: {
-                        name: `institutes/${instituteId}/license/current`,
-                        fields: {
-                            licenseKey,
-                            planId: 'smart199',
-                            status: 'active',
-                            isTrial: true,
-                            activatedAt: startAt.toISOString(),
-                            validUntil: endAt.toISOString(),
-                            updatedAt: nowIso(),
-                        },
-                        updateMask: [
-                            'licenseKey',
-                            'planId',
-                            'status',
-                            'isTrial',
-                            'activatedAt',
-                            'validUntil',
-                            'updatedAt',
-                        ],
-                    },
-                },
-                {
-                    update: {
-                        name: `subscription_audit_logs/log_${Date.now()}`,
-                        fields: {
-                            action: 'TRIAL_STARTED_AUTOMATIC',
-                            instituteId,
-                            performedBy: userUid,
-                            oldValue: institute.subscriptionStatus || 'none',
-                            newValue: 'trial',
-                            reason: '7-day automated trial activation',
-                            timestamp: nowIso(),
-                        },
-                    },
-                },
-            ]);
+            await this.firestore.commitBatchWrites(writes);
         }
         catch (err) {
             const errMsg = err instanceof Error ? err.message : String(err);
             if (errMsg.includes('already exists') ||
                 errMsg.includes('ALREADY_EXISTS') ||
                 errMsg.includes('FAILED_PRECONDITION')) {
-                // A concurrent request won the race. Re-fetch and return the valid trial state or reject
                 const createdTrial = await this.firestore.getDocument(`subscription_trials/${instituteId}`);
                 if (createdTrial?.endAt && new Date(createdTrial.endAt).getTime() > Date.now()) {
                     return {
                         success: true,
                         instituteId,
+                        planId: createdTrial.planId || trialPlan.id,
                         trialEndsAt: createdTrial.endAt,
                         durationDays: DEFAULT_TRIAL_DAYS,
                         licenseKey: createdTrial.licenseKey || licenseKey,
@@ -1349,13 +2194,15 @@ class TrialService {
         return {
             success: true,
             instituteId,
+            planId: trialPlan.id,
+            planName: trialPlan.name,
             trialEndsAt: endAt.toISOString(),
             durationDays: DEFAULT_TRIAL_DAYS,
             licenseKey,
             status: 'trial',
         };
     }
-    async grantAdminTrial(instituteId, durationDays, reason, adminUid) {
+    async grantAdminTrial(instituteId, durationDays, reason, adminUid, planIdOverride) {
         if (durationDays <= 0 || durationDays > 365) {
             throw new AppError('Trial duration must be between 1 and 365 days', 400);
         }
@@ -1363,6 +2210,8 @@ class TrialService {
         if (!institute) {
             throw new NotFoundError(`Institute ${instituteId} not found`);
         }
+        const trialPlan = await resolveTrialPlan(this.firestore);
+        const effectivePlanId = planIdOverride?.trim() || trialPlan.id;
         const startAt = nowUtc();
         const endAt = addDays(startAt, durationDays);
         const trialId = `admin_trial_${instituteId}_${Date.now()}`;
@@ -1374,6 +2223,7 @@ class TrialService {
                     fields: {
                         trialId,
                         instituteId,
+                        planId: effectivePlanId,
                         durationDays,
                         startAt: startAt.toISOString(),
                         endAt: endAt.toISOString(),
@@ -1387,15 +2237,17 @@ class TrialService {
                 update: {
                     name: `institutes/${instituteId}`,
                     fields: {
+                        trialUsed: true,
                         trialStartedAt: startAt.toISOString(),
                         trialEndsAt: endAt.toISOString(),
                         subscriptionStatus: 'trial',
                         activeSubscriptionId: null,
-                        planTier: 'smart199',
+                        planTier: effectivePlanId,
                         licenseKey,
                         updatedAt: nowIso(),
                     },
                     updateMask: [
+                        'trialUsed',
                         'trialStartedAt',
                         'trialEndsAt',
                         'subscriptionStatus',
@@ -1411,8 +2263,8 @@ class TrialService {
                     name: `institutes/${instituteId}/license/current`,
                     fields: {
                         licenseKey,
-                        planId: 'smart199',
-                        status: 'active',
+                        planId: effectivePlanId,
+                        status: 'trial',
                         isTrial: true,
                         activatedAt: startAt.toISOString(),
                         validUntil: endAt.toISOString(),
@@ -1447,6 +2299,7 @@ class TrialService {
         return {
             success: true,
             instituteId,
+            planId: effectivePlanId,
             trialEndsAt: endAt.toISOString(),
             durationDays,
             licenseKey,
@@ -1464,9 +2317,10 @@ class TrialService {
                     name: `institutes/${instituteId}`,
                     fields: {
                         subscriptionStatus: 'revoked',
+                        trialUsed: true,
                         updatedAt: nowIso(),
                     },
-                    updateMask: ['subscriptionStatus', 'updatedAt'],
+                    updateMask: ['subscriptionStatus', 'trialUsed', 'updatedAt'],
                 },
             },
             {
@@ -1517,6 +2371,203 @@ class TrialService {
             status: 'revoked',
             message: 'Subscription or trial successfully revoked',
         };
+    }
+}
+
+// === src/subscription/backup-quota-service.ts ===
+function getUtcDateKeyAndReset(now = nowUtc()) {
+    const y = now.getUTCFullYear();
+    const m = String(now.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(now.getUTCDate()).padStart(2, '0');
+    const nextMidnight = new Date(Date.UTC(y, now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0, 0));
+    return {
+        dateKey: `${y}-${m}-${d}`,
+        resetAt: nextMidnight.toISOString(),
+    };
+}
+class BackupQuotaService {
+    firestore;
+    env;
+    constructor(firestore, env) {
+        this.firestore = firestore;
+        this.env = env;
+    }
+    resolveConfiguredDefaultLimit() {
+        const raw = Number(this.env?.DEFAULT_BACKUP_RESTORE_DAILY_LIMIT ?? DEFAULT_DAILY_BACKUP_RESTORE_LIMIT);
+        return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : DEFAULT_DAILY_BACKUP_RESTORE_LIMIT;
+    }
+    /**
+     * Reads the current daily backup/restore quota without consuming a slot.
+     */
+    async getQuotaStatus(instituteId) {
+        const subService = new SubscriptionService(this.firestore, this.env);
+        const status = await subService.getSubscriptionStatus(instituteId);
+        const { dateKey, resetAt } = getUtcDateKeyAndReset();
+        const planLimit = status.quotas?.dailyBackupRestoreLimit ?? this.resolveConfiguredDefaultLimit();
+        const limit = status.isValid && status.featurePermissions.cloudSync === 'full'
+            ? Math.max(0, Math.min(planLimit, DEFAULT_DAILY_BACKUP_RESTORE_LIMIT))
+            : 0;
+        const instDoc = await this.firestore.getDocument(`institutes/${instituteId}`);
+        const rawUsed = instDoc && instDoc.backupOpsDate === dateKey
+            ? Math.max(0, Number(instDoc.backupOpsCount || 0))
+            : 0;
+        const remaining = Math.max(0, limit - rawUsed);
+        return {
+            dateKey,
+            used: rawUsed,
+            limit,
+            remaining,
+            resetAt,
+            canOperate: status.isValid && status.featurePermissions.cloudSync === 'full' && remaining > 0,
+        };
+    }
+    /**
+     * Authorizes and atomically consumes 1 combined daily backup/restore slot
+     * using optimistic concurrency control (`currentDocument.updateTime`) + requestId idempotency.
+     */
+    async authorizeOperation(instituteId, operation, requestId) {
+        if (operation !== 'backup' && operation !== 'restore') {
+            throw new AppError("operation must be 'backup' or 'restore'", 400, 'INVALID_OPERATION');
+        }
+        const trimmedReqId = requestId.trim();
+        if (!trimmedReqId || trimmedReqId.length < 4 || trimmedReqId.length > 128) {
+            throw new AppError('Valid requestId (4-128 chars) is required', 400, 'INVALID_REQUEST_ID');
+        }
+        // 1. Validate subscription and cloudSync entitlement first (consumes ZERO slots on rejection)
+        const subService = new SubscriptionService(this.firestore, this.env);
+        const status = await subService.getSubscriptionStatus(instituteId);
+        if (!status.isValid || status.featurePermissions.cloudSync !== 'full') {
+            throw new ForbiddenError('Cloud backup and restore require an active subscription or trial with Cloud Sync enabled.');
+        }
+        const planLimit = status.quotas?.dailyBackupRestoreLimit ?? this.resolveConfiguredDefaultLimit();
+        const limit = Math.max(0, Math.min(planLimit, DEFAULT_DAILY_BACKUP_RESTORE_LIMIT));
+        if (limit <= 0) {
+            throw new ForbiddenError('Cloud backup/restore is not included in your current plan.');
+        }
+        const { dateKey, resetAt } = getUtcDateKeyAndReset();
+        const usageDocPath = `institutes/${instituteId}/usage/backup_${dateKey}`;
+        const idempDocPath = `institutes/${instituteId}/backup_ops_log/${trimmedReqId}`;
+        // 2. Idempotency check so network retries of the SAME logical backup/restore don't double-charge
+        const existingOp = await this.firestore.getDocument(idempDocPath);
+        if (existingOp && existingOp.dateKey === dateKey) {
+            return {
+                authorized: true,
+                operation: existingOp.operation || operation,
+                requestId: trimmedReqId,
+                dateKey,
+                used: existingOp.used ?? 1,
+                limit: existingOp.limit ?? limit,
+                remaining: existingOp.remaining ?? Math.max(0, limit - (existingOp.used ?? 1)),
+                resetAt: existingOp.resetAt || resetAt,
+                canOperate: (existingOp.remaining ?? 0) > 0,
+                idempotentReplay: true,
+            };
+        }
+        // 3. Atomic increment loop with optimistic concurrency control (up to 4 retries)
+        for (let attempt = 0; attempt < 4; attempt++) {
+            const [instDoc, usageDoc] = await Promise.all([
+                this.firestore.getDocument(`institutes/${instituteId}`),
+                this.firestore.getDocument(usageDocPath),
+            ]);
+            const currentFromUsage = usageDoc ? Number(usageDoc.count || 0) : null;
+            const currentFromInst = instDoc && instDoc.backupOpsDate === dateKey ? Number(instDoc.backupOpsCount || 0) : 0;
+            const currentUsed = Math.max(0, currentFromUsage ?? currentFromInst);
+            if (currentUsed >= limit) {
+                throw new AppError(`Daily cloud backup/restore limit reached (${limit}/${limit}). Next reset at ${resetAt}.`, 429, 'BACKUP_DAILY_LIMIT_REACHED');
+            }
+            const nextUsed = currentUsed + 1;
+            const remaining = Math.max(0, limit - nextUsed);
+            const writes = [
+                {
+                    currentDocument: usageDoc?._updateTime
+                        ? { updateTime: usageDoc._updateTime }
+                        : { exists: false },
+                    update: {
+                        name: usageDocPath,
+                        fields: {
+                            dateKey,
+                            count: nextUsed,
+                            limit,
+                            lastOperation: operation,
+                            lastRequestId: trimmedReqId,
+                            updatedAt: nowIso(),
+                        },
+                    },
+                },
+                {
+                    ...(instDoc?._updateTime ? { currentDocument: { updateTime: instDoc._updateTime } } : {}),
+                    update: {
+                        name: `institutes/${instituteId}`,
+                        fields: {
+                            backupOpsDate: dateKey,
+                            backupOpsCount: nextUsed,
+                            backupOpsLimit: limit,
+                            updatedAt: nowIso(),
+                        },
+                        updateMask: ['backupOpsDate', 'backupOpsCount', 'backupOpsLimit', 'updatedAt'],
+                    },
+                },
+                {
+                    currentDocument: { exists: false },
+                    update: {
+                        name: idempDocPath,
+                        fields: {
+                            requestId: trimmedReqId,
+                            operation,
+                            dateKey,
+                            used: nextUsed,
+                            limit,
+                            remaining,
+                            resetAt,
+                            createdAt: nowIso(),
+                        },
+                    },
+                },
+            ];
+            try {
+                await this.firestore.commitBatchWrites(writes);
+                return {
+                    authorized: true,
+                    operation,
+                    requestId: trimmedReqId,
+                    dateKey,
+                    used: nextUsed,
+                    limit,
+                    remaining,
+                    resetAt,
+                    canOperate: remaining > 0,
+                };
+            }
+            catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                const isConflict = msg.includes('FAILED_PRECONDITION') ||
+                    msg.includes('ALREADY_EXISTS') ||
+                    msg.includes('ABORTED') ||
+                    msg.includes('409') ||
+                    msg.includes('412');
+                if (isConflict && attempt < 3) {
+                    // Check idempotency again in case a duplicate concurrent request succeeded
+                    const replay = await this.firestore.getDocument(idempDocPath);
+                    if (replay && replay.dateKey === dateKey) {
+                        return {
+                            authorized: true,
+                            operation: replay.operation || operation,
+                            requestId: trimmedReqId,
+                            dateKey,
+                            used: replay.used ?? 1,
+                            limit: replay.limit ?? limit,
+                            remaining: replay.remaining ?? 0,
+                            resetAt: replay.resetAt || resetAt,
+                            canOperate: (replay.remaining ?? 0) > 0,
+                            idempotentReplay: true,
+                        };
+                    }
+                    continue;
+                }
+                throw err;
+            }
+        }
+        throw new AppError('Could not reserve daily backup operation slot due to contention', 409, 'CONTENTION');
     }
 }
 
@@ -1596,17 +2647,27 @@ class PaymentService {
             this.env.RAZORPAY_KEY_SECRET.trim().length > 0);
     }
     async getActivePlans() {
-        return (await resolveDynamicPlans(this.firestore));
+        return await resolveDynamicPlans(this.firestore, {
+            includeArchived: false,
+            includeInactive: false,
+        });
+    }
+    async getAllPlans() {
+        return await resolveDynamicPlans(this.firestore, {
+            includeArchived: true,
+            includeInactive: true,
+        });
     }
     async createOrder(instituteId, planId, userUid, isAnnual = false) {
         const plans = await this.getActivePlans();
-        const plan = plans.find((p) => p.id === planId) || SUBSCRIPTION_PLANS.find((p) => p.id === planId);
+        const plan = findPlanById(plans, planId, { allowInactiveOrArchived: false, fallbackFirst: false });
         if (!plan) {
-            throw new AppError(`Invalid plan ID: ${planId}`, 400);
+            throw new AppError(`Invalid or inactive plan ID: ${planId}`, 400);
         }
-        const effectivePriceINR = isAnnual
-            ? (plan.annualPriceINR || plan.priceINR * 12)
-            : plan.priceINR;
+        const effectivePrice = isAnnual
+            ? (plan.annualPrice || plan.price * 12)
+            : plan.price;
+        const currency = (plan.currency || 'INR').toUpperCase();
         if (!this.isConfigured()) {
             return {
                 success: false,
@@ -1614,12 +2675,15 @@ class PaymentService {
                 code: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
                 message: 'Razorpay payment gateway credentials (RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET) are not configured on the backend. Subscriptions cannot be purchased yet. Please use the 7-day trial or contact institute administration.',
                 planId: plan.id,
-                amountINR: effectivePriceINR,
+                amount: effectivePrice,
+                amountINR: effectivePrice,
+                currency,
+                currencySymbol: plan.currencySymbol,
                 isAnnual: Boolean(isAnnual),
             };
         }
         // Call Razorpay API to generate order
-        const amountInPaise = effectivePriceINR * 100;
+        const amountInSmallestUnit = Math.round(effectivePrice * 100);
         const authHeader = btoa(`${this.env.RAZORPAY_KEY_ID}:${this.env.RAZORPAY_KEY_SECRET}`);
         const res = await fetch('https://api.razorpay.com/v1/orders', {
             method: 'POST',
@@ -1628,12 +2692,13 @@ class PaymentService {
                 'Content-Type': 'application/json',
             },
             body: JSON.stringify({
-                amount: amountInPaise,
-                currency: 'INR',
+                amount: amountInSmallestUnit,
+                currency,
                 receipt: `rcpt_${instituteId.substring(0, 8)}_${Date.now()}`,
                 notes: {
                     instituteId,
                     planId: plan.id,
+                    planVersion: String(plan.version),
                     isAnnual: String(Boolean(isAnnual)),
                     requestedBy: userUid,
                 },
@@ -1650,9 +2715,11 @@ class PaymentService {
             orderId: orderData.id,
             instituteId,
             planId: plan.id,
-            amount: effectivePriceINR,
+            planVersion: plan.version,
+            planSnapshot: plan,
+            amount: effectivePrice,
             isAnnual: Boolean(isAnnual),
-            currency: 'INR',
+            currency,
             status: 'created',
             createdAt: nowIso(),
         });
@@ -1662,7 +2729,8 @@ class PaymentService {
             orderId: orderData.id,
             keyId: this.env.RAZORPAY_KEY_ID,
             amount: orderData.amount,
-            currency: orderData.currency,
+            currency: orderData.currency || currency,
+            currencySymbol: plan.currencySymbol,
             planId: plan.id,
             planName: plan.name,
             isAnnual: Boolean(isAnnual),
@@ -1681,9 +2749,9 @@ class PaymentService {
                 message: 'Payment verification is disabled: Razorpay credentials are not yet configured on the server. No fake activations are permitted.',
             };
         }
-        // Validate plan exists
-        const plans = await this.getActivePlans();
-        const plan = plans.find((p) => p.id === planId) || SUBSCRIPTION_PLANS.find((p) => p.id === planId);
+        // Validate plan exists (allow active or archived if bound to an existing created order)
+        const plans = await this.getAllPlans();
+        const plan = findPlanById(plans, planId, { allowInactiveOrArchived: true, fallbackFirst: false });
         if (!plan) {
             throw new AppError(`Invalid plan ID: ${planId}`, 400, 'INVALID_PLAN_ID');
         }
@@ -1716,15 +2784,16 @@ class PaymentService {
         // Verify plan & price binding against recorded order if present
         const orderDoc = await this.firestore.getDocument(`institutes/${instituteId}/subscription_orders/${orderId}`);
         const isAnnualOrder = Boolean(orderDoc?.isAnnual);
-        const expectedPriceINR = isAnnualOrder
-            ? (plan.annualPriceINR || plan.priceINR * 12)
-            : plan.priceINR;
+        const expectedPrice = isAnnualOrder
+            ? (plan.annualPrice || plan.price * 12)
+            : plan.price;
+        const currency = (orderDoc?.currency || plan.currency || 'INR').toUpperCase();
         if (orderDoc) {
             if (orderDoc.planId && orderDoc.planId !== plan.id) {
                 throw new AppError(`Payment tampering detected: Order ${orderId} was created for plan '${orderDoc.planId}', but verification requested '${plan.id}'`, 400, 'PLAN_MISMATCH');
             }
-            if (orderDoc.amount && orderDoc.amount !== expectedPriceINR) {
-                throw new AppError(`Payment tampering detected: Order amount ₹${orderDoc.amount} does not match expected plan price ₹${expectedPriceINR}`, 400, 'AMOUNT_MISMATCH');
+            if (orderDoc.amount && orderDoc.amount !== expectedPrice) {
+                throw new AppError(`Payment tampering detected: Order amount ${orderDoc.amount} does not match expected plan price ${expectedPrice}`, 400, 'AMOUNT_MISMATCH');
             }
         }
         // Check duplicate payment
@@ -1759,9 +2828,10 @@ class PaymentService {
                             orderId,
                             razorpayPaymentId: paymentId,
                             planId: plan.id,
-                            amount: expectedPriceINR,
+                            planVersion: plan.version,
+                            amount: expectedPrice,
                             isAnnual: isAnnualOrder,
-                            currency: 'INR',
+                            currency,
                             status: 'captured',
                             subscriptionId,
                             verifiedAt: nowIso(),
@@ -1776,10 +2846,13 @@ class PaymentService {
                             subscriptionId,
                             instituteId,
                             planId: plan.id,
+                            planVersion: plan.version,
                             planName: plan.name,
-                            amount: expectedPriceINR,
+                            planSnapshot: plan,
+                            amount: expectedPrice,
                             isAnnual: isAnnualOrder,
-                            currency: 'INR',
+                            currency,
+                            currencySymbol: plan.currencySymbol,
                             status: 'active',
                             startAt: startAt.toISOString(),
                             endAt: endAt.toISOString(),
@@ -1817,6 +2890,7 @@ class PaymentService {
                         fields: {
                             licenseKey,
                             planId: plan.id,
+                            planVersion: plan.version,
                             status: 'active',
                             isTrial: false,
                             paymentId,
@@ -1827,6 +2901,7 @@ class PaymentService {
                         updateMask: [
                             'licenseKey',
                             'planId',
+                            'planVersion',
                             'status',
                             'isTrial',
                             'paymentId',
@@ -1905,20 +2980,27 @@ class PaymentService {
             const paymentId = paymentEntity?.id;
             const orderId = paymentEntity?.order_id || orderEntity?.id;
             const instituteId = paymentEntity?.notes?.instituteId || orderEntity?.notes?.instituteId;
-            const planId = paymentEntity?.notes?.planId || orderEntity?.notes?.planId || 'core99';
+            const planId = paymentEntity?.notes?.planId || orderEntity?.notes?.planId || '';
             if (paymentId && orderId && instituteId) {
                 const existingPayment = await this.firestore.getDocument(`subscription_payments/${paymentId}`);
                 if (!existingPayment) {
-                    const plans = await this.getActivePlans();
-                    const plan = matchPlanById(plans, planId);
+                    const plans = await this.getAllPlans();
+                    const plan = findPlanById(plans, planId, {
+                        allowInactiveOrArchived: true,
+                        fallbackFirst: true,
+                    });
+                    if (!plan) {
+                        throw new AppError(`Unable to resolve plan '${planId}' for webhook`, 400, 'INVALID_PLAN_ID');
+                    }
                     const orderDoc = await this.firestore.getDocument(`institutes/${instituteId}/subscription_orders/${orderId}`);
                     const isAnnualOrder = Boolean(orderDoc?.isAnnual) ||
                         paymentEntity?.notes?.isAnnual === 'true' ||
                         orderEntity?.notes?.isAnnual === 'true';
-                    const effectivePriceINR = orderDoc?.amount ??
+                    const effectivePrice = orderDoc?.amount ??
                         (typeof paymentEntity?.amount === 'number' && paymentEntity.amount > 0
                             ? Math.round(paymentEntity.amount / 100)
-                            : (isAnnualOrder ? (plan.annualPriceINR || plan.priceINR * 12) : plan.priceINR));
+                            : (isAnnualOrder ? (plan.annualPrice || plan.price * 12) : plan.price));
+                    const currency = (orderDoc?.currency || paymentEntity?.currency || plan.currency || 'INR').toUpperCase();
                     const durationDays = isAnnualOrder ? 365 : (plan.durationDays || 30);
                     const startAt = nowUtc();
                     const endAt = addDays(startAt, durationDays);
@@ -1934,9 +3016,10 @@ class PaymentService {
                                     instituteId,
                                     orderId,
                                     planId: plan.id,
-                                    amount: effectivePriceINR,
+                                    planVersion: plan.version,
+                                    amount: effectivePrice,
                                     isAnnual: isAnnualOrder,
-                                    currency: 'INR',
+                                    currency,
                                     status: 'captured',
                                     subscriptionId,
                                     source: 'webhook',
@@ -1952,10 +3035,13 @@ class PaymentService {
                                     subscriptionId,
                                     instituteId,
                                     planId: plan.id,
+                                    planVersion: plan.version,
                                     planName: plan.name,
-                                    amount: effectivePriceINR,
+                                    planSnapshot: plan,
+                                    amount: effectivePrice,
                                     isAnnual: isAnnualOrder,
-                                    currency: 'INR',
+                                    currency,
+                                    currencySymbol: plan.currencySymbol,
                                     status: 'active',
                                     startAt: startAt.toISOString(),
                                     endAt: endAt.toISOString(),
@@ -2192,7 +3278,7 @@ class AdminService {
     constructor(firestore) {
         this.firestore = firestore;
     }
-    async listInstitutes(queryText, limit = 50) {
+    async listInstitutes(queryText, limit = 200) {
         const list = await this.firestore.runQuery('institutes', [], limit);
         if (!queryText || queryText.trim().length === 0) {
             return list;
@@ -2205,7 +3291,7 @@ class AdminService {
             return name.includes(q) || email.includes(q) || id.includes(q);
         });
     }
-    async listSubscriptions(statusFilter, limit = 50) {
+    async listSubscriptions(statusFilter, limit = 200) {
         const filters = statusFilter && statusFilter !== 'all'
             ? [{ field: 'status', op: 'EQUAL', value: statusFilter }]
             : [];
@@ -2218,20 +3304,32 @@ class AdminService {
         }
         return sub;
     }
-    async activateSubscription(instituteId, planTier, durationMonths, reason, adminUid) {
-        if (durationMonths < 1 || durationMonths > 60) {
-            throw new AppError('Duration must be between 1 and 60 months', 400, 'INVALID_INPUT');
+    async activateSubscription(instituteId, planTier, durationMonths, reason, adminUid, durationDaysOverride) {
+        if ((durationDaysOverride !== undefined && (durationDaysOverride < 1 || durationDaysOverride > 3650)) ||
+            (durationDaysOverride === undefined && (durationMonths < 1 || durationMonths > 60))) {
+            throw new AppError('Duration must be between 1 and 60 months (or 1-3650 days)', 400, 'INVALID_INPUT');
         }
         const institute = await this.firestore.getDocument(`institutes/${instituteId}`);
         if (!institute) {
             throw new NotFoundError(`Institute ${instituteId} not found`);
         }
-        const plans = await resolveDynamicPlans(this.firestore);
-        const matchedPlan = matchPlanById(plans, planTier);
+        const plans = await resolveDynamicPlans(this.firestore, {
+            includeArchived: false,
+            includeInactive: true,
+        });
+        const matchedPlan = findPlanById(plans, planTier, {
+            allowInactiveOrArchived: true,
+            fallbackFirst: true,
+        });
+        if (!matchedPlan) {
+            throw new AppError(`Subscription plan '${planTier}' not found`, 404, 'PLAN_NOT_FOUND');
+        }
         const startAt = nowUtc();
-        const durationDays = durationMonths % 12 === 0
-            ? (durationMonths / 12) * 365
-            : Math.round(durationMonths * (matchedPlan.durationDays || 30));
+        const durationDays = durationDaysOverride !== undefined
+            ? Math.round(durationDaysOverride)
+            : (durationMonths % 12 === 0
+                ? (durationMonths / 12) * 365
+                : Math.round(durationMonths * (matchedPlan.durationDays || 30)));
         const endAt = addDays(startAt, durationDays);
         const subscriptionId = `sub_${instituteId}_${Date.now()}`;
         const licenseKey = `LIC-ADMIN-${matchedPlan.id.toUpperCase()}-${Date.now().toString().slice(-6)}`;
@@ -2243,17 +3341,21 @@ class AdminService {
                         subscriptionId,
                         instituteId,
                         planId: matchedPlan.id,
+                        planVersion: matchedPlan.version,
                         planName: matchedPlan.name,
+                        planSnapshot: matchedPlan,
                         amount: 0,
-                        planPriceINR: matchedPlan.priceINR,
-                        currency: 'INR',
+                        planPrice: matchedPlan.price,
+                        planPriceINR: matchedPlan.price,
+                        currency: matchedPlan.currency,
+                        currencySymbol: matchedPlan.currencySymbol,
                         status: 'active',
                         startAt: startAt.toISOString(),
                         endAt: endAt.toISOString(),
                         source: 'admin_manual',
                         licenseKey,
                         createdBy: adminUid,
-                        reason: reason || `Admin plan activation (${durationMonths} months)`,
+                        reason: reason || `Admin plan activation (${durationDays} days)`,
                         createdAt: nowIso(),
                         updatedAt: nowIso(),
                     },
@@ -2284,6 +3386,7 @@ class AdminService {
                     fields: {
                         licenseKey,
                         planId: matchedPlan.id,
+                        planVersion: matchedPlan.version,
                         status: 'active',
                         isTrial: false,
                         activatedAt: startAt.toISOString(),
@@ -2293,6 +3396,7 @@ class AdminService {
                     updateMask: [
                         'licenseKey',
                         'planId',
+                        'planVersion',
                         'status',
                         'isTrial',
                         'activatedAt',
@@ -2309,8 +3413,8 @@ class AdminService {
                         instituteId,
                         performedBy: adminUid,
                         oldValue: institute.subscriptionStatus || 'none',
-                        newValue: `${matchedPlan.id}_${durationMonths}m`,
-                        reason: reason || `Admin activated ${matchedPlan.name} for ${durationMonths} months`,
+                        newValue: `${matchedPlan.id}_${durationDays}d`,
+                        reason: reason || `Admin activated ${matchedPlan.name} for ${durationDays} days`,
                         timestamp: nowIso(),
                     },
                 },
@@ -2322,6 +3426,8 @@ class AdminService {
             instituteId,
             planId: matchedPlan.id,
             planName: matchedPlan.name,
+            currency: matchedPlan.currency,
+            currencySymbol: matchedPlan.currencySymbol,
             licenseKey,
             status: 'active',
             startAt: startAt.toISOString(),
@@ -2464,22 +3570,35 @@ class AnalyticsService {
         this.firestore = firestore;
     }
     async getOverview() {
-        const [institutes, subscriptions, payments] = await Promise.all([
-            this.firestore.runQuery('institutes', [], 200),
-            this.firestore.runQuery('subscriptions', [], 200),
-            this.firestore.runQuery('subscription_payments', [], 200),
+        const [institutes, subscriptions, payments, plans] = await Promise.all([
+            this.firestore.runQuery('institutes', [], 1000),
+            this.firestore.runQuery('subscriptions', [], 1000),
+            this.firestore.runQuery('subscription_payments', [], 1000),
+            resolveDynamicPlans(this.firestore, { includeArchived: true, includeInactive: true }),
         ]);
         let activeSubscriptions = 0;
         let activeTrials = 0;
         let expiredSubscriptions = 0;
         let revokedSubscriptions = 0;
+        let unsubscribedInstitutes = 0;
         let expiringSoon = 0;
+        const planDistribution = {};
+        for (const p of plans) {
+            planDistribution[p.id] = { planId: p.id, planName: p.name, count: 0 };
+        }
         const now = Date.now();
         const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
         for (const inst of institutes) {
-            const status = inst.subscriptionStatus;
+            const status = String(inst.subscriptionStatus || '').toLowerCase();
             if (status === 'active') {
                 activeSubscriptions++;
+                const tier = String(inst.planTier || '');
+                if (tier) {
+                    if (!planDistribution[tier]) {
+                        planDistribution[tier] = { planId: tier, planName: tier, count: 0 };
+                    }
+                    planDistribution[tier].count++;
+                }
             }
             else if (status === 'trial') {
                 activeTrials++;
@@ -2490,20 +3609,27 @@ class AnalyticsService {
             else if (status === 'revoked') {
                 revokedSubscriptions++;
             }
+            else {
+                unsubscribedInstitutes++;
+            }
             const endStr = inst.trialEndsAt || null;
-            if (endStr) {
+            if (endStr && status === 'trial') {
                 const endMs = new Date(endStr).getTime();
                 if (endMs > now && endMs - now <= sevenDaysMs) {
                     expiringSoon++;
                 }
             }
         }
-        // Revenue calculation from verified payments
         let totalRevenueINR = 0;
+        const revenueByCurrency = {};
         for (const p of payments) {
             const amount = Number(p.amount || 0);
-            if (!isNaN(amount)) {
-                totalRevenueINR += amount;
+            if (!isNaN(amount) && amount > 0) {
+                const curr = String(p.currency || 'INR').toUpperCase();
+                revenueByCurrency[curr] = (revenueByCurrency[curr] || 0) + amount;
+                if (curr === 'INR') {
+                    totalRevenueINR += amount;
+                }
             }
         }
         return {
@@ -2512,9 +3638,15 @@ class AnalyticsService {
             activeTrials,
             expiredSubscriptions,
             revokedSubscriptions,
+            unsubscribedInstitutes,
+            totalSubscriptionsCount: subscriptions.length,
             trialsExpiringSoon: expiringSoon,
             totalRevenueINR,
+            revenueByCurrency,
             verifiedPaymentsCount: payments.length,
+            activePlansCount: plans.filter((p) => p.isActive && !p.archived).length,
+            totalPlansCount: plans.length,
+            planDistribution: Object.values(planDistribution),
             timestamp: new Date().toISOString(),
         };
     }
@@ -2542,11 +3674,13 @@ async function handleHealth(firestore, origin = null) {
     }, isHealthy ? 200 : 503, origin);
 }
 async function handlePlans(firestore, origin = null) {
-    const plans = await resolveDynamicPlans(firestore);
+    const catalog = await resolvePlanCatalogDoc(firestore);
+    const activePlans = catalog.plans.filter((p) => p.isActive && !p.archived);
     return jsonResponse({
         success: true,
-        plans,
-        trialDurationDays: 7,
+        plans: activePlans,
+        plansVersion: catalog.plansVersion,
+        trialDurationDays: catalog.trialDurationDays,
     }, 200, origin);
 }
 
@@ -2557,11 +3691,8 @@ async function authenticateRequest(request, env, clientSuppliedInstituteId) {
         throw new UnauthorizedError('Missing or malformed Authorization header');
     }
     const token = authHeader.substring(7).trim();
-    // Pass env for token revocation / account disabled check
     const user = await verifyFirebaseIdToken(token, env.FIREBASE_PROJECT_ID, env);
-    // Derive authoritative institute association from verified token
     const instituteId = user.uid;
-    // Strict cross-institute IDOR authorization check
     if (clientSuppliedInstituteId &&
         clientSuppliedInstituteId.trim().length > 0 &&
         clientSuppliedInstituteId.trim() !== instituteId) {
@@ -2573,7 +3704,7 @@ async function handleSubscriptionStatus(request, env, firestore, origin = null) 
     const url = new URL(request.url);
     const queryInstId = url.searchParams.get('instituteId') || undefined;
     const { instituteId } = await authenticateRequest(request, env, queryInstId);
-    const service = new SubscriptionService(firestore);
+    const service = new SubscriptionService(firestore, env);
     const status = await service.getSubscriptionStatus(instituteId);
     return jsonResponse({ success: true, data: status }, 200, origin);
 }
@@ -2581,16 +3712,33 @@ async function handleStartTrial(request, env, firestore, origin = null) {
     const body = await parseJsonBody(request);
     const { user, instituteId } = await authenticateRequest(request, env, body.instituteId);
     const trialService = new TrialService(firestore);
-    const result = await trialService.startAutomaticTrial(instituteId, user.uid);
+    const result = await trialService.startAutomaticTrial(instituteId, user.uid, typeof user.email === 'string' ? user.email : undefined);
     return jsonResponse({ success: true, data: result }, 200, origin);
 }
 async function handleRefreshSubscription(request, env, firestore, origin = null) {
     const url = new URL(request.url);
     const queryInstId = url.searchParams.get('instituteId') || undefined;
     const { instituteId } = await authenticateRequest(request, env, queryInstId);
-    const service = new SubscriptionService(firestore);
+    const service = new SubscriptionService(firestore, env);
     const status = await service.getSubscriptionStatus(instituteId);
     return jsonResponse({ success: true, refreshed: true, data: status }, 200, origin);
+}
+async function handleBackupQuotaStatus(request, env, firestore, origin = null) {
+    const url = new URL(request.url);
+    const queryInstId = url.searchParams.get('instituteId') || undefined;
+    const { instituteId } = await authenticateRequest(request, env, queryInstId);
+    const quotaService = new BackupQuotaService(firestore, env);
+    const quota = await quotaService.getQuotaStatus(instituteId);
+    return jsonResponse({ success: true, data: quota }, 200, origin);
+}
+async function handleBackupAuthorize(request, env, firestore, origin = null) {
+    const body = await parseJsonBody(request);
+    const { instituteId } = await authenticateRequest(request, env, body.instituteId);
+    const operation = assertRequiredString(body.operation, 'operation').toLowerCase();
+    const requestId = assertRequiredString(body.requestId ?? request.headers.get('idempotency-key'), 'requestId');
+    const quotaService = new BackupQuotaService(firestore, env);
+    const result = await quotaService.authorizeOperation(instituteId, operation, requestId);
+    return jsonResponse({ success: true, data: result }, 200, origin);
 }
 async function handleCreateOrder(request, env, firestore, origin = null) {
     const body = await parseJsonBody(request);
@@ -2721,11 +3869,16 @@ async function handleAdminActivateSubscription(request, env, firestore, origin =
     const admin = await authenticateAdmin(request, env, firestore);
     const instituteId = assertRequiredString(body.instituteId, 'instituteId');
     const planTier = assertRequiredString(body.planTier ?? body.planId, 'planTier');
-    const durationMonths = assertRequiredNumber(body.durationMonths ?? 12, 'durationMonths', 1);
+    const durationDaysOverride = typeof body.durationDays === 'number' && body.durationDays > 0
+        ? body.durationDays
+        : undefined;
+    const durationMonths = durationDaysOverride !== undefined
+        ? 1
+        : assertRequiredNumber(body.durationMonths ?? 12, 'durationMonths', 1);
     const reason = typeof body.reason === 'string' && body.reason.trim().length > 0
         ? body.reason.trim()
         : 'Admin plan activation';
-    return withAdminIdempotency(request, body.idempotencyKey, firestore, admin.uid, { instituteId, planTier }, origin, () => new AdminService(firestore).activateSubscription(instituteId, planTier, durationMonths, reason, admin.uid));
+    return withAdminIdempotency(request, body.idempotencyKey, firestore, admin.uid, { instituteId, planTier }, origin, () => new AdminService(firestore).activateSubscription(instituteId, planTier, durationMonths, reason, admin.uid, durationDaysOverride));
 }
 async function handleAdminExtendSubscription(request, env, firestore, origin = null) {
     const body = await parseJsonBody(request);
@@ -2750,8 +3903,93 @@ async function handleAdminAuditLogs(request, env, firestore, origin = null) {
 }
 async function handleAdminGetPlans(request, env, firestore, origin = null) {
     await authenticateAdmin(request, env, firestore);
-    const plans = await resolveDynamicPlans(firestore);
-    return jsonResponse({ success: true, plans }, 200, origin);
+    const catalog = await resolvePlanCatalogDoc(firestore);
+    return jsonResponse({
+        success: true,
+        plans: catalog.plans,
+        plansVersion: catalog.plansVersion,
+        trialDurationDays: catalog.trialDurationDays,
+    }, 200, origin);
+}
+async function handleAdminCreatePlan(request, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request);
+    if (Array.isArray(body.plans)) {
+        const saved = await replaceDynamicPlans(firestore, body.plans, admin.uid);
+        return jsonResponse({
+            success: true,
+            plans: saved.plans,
+            plansVersion: saved.plansVersion,
+            message: 'Subscription plans updated successfully',
+        }, 200, origin);
+    }
+    const { plan, catalog } = await createDynamicPlan(firestore, body, admin.uid);
+    return jsonResponse({
+        success: true,
+        plan,
+        plans: catalog.plans,
+        plansVersion: catalog.plansVersion,
+        message: `Plan "${plan.name}" created successfully`,
+    }, 201, origin);
+}
+async function handleAdminUpdatePlanById(request, planId, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request);
+    const { plan, catalog } = await updateDynamicPlan(firestore, planId, body, admin.uid);
+    return jsonResponse({
+        success: true,
+        plan,
+        plans: catalog.plans,
+        plansVersion: catalog.plansVersion,
+        message: `Plan "${plan.name}" updated successfully`,
+    }, 200, origin);
+}
+async function handleAdminDuplicatePlan(request, planId, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request).catch(() => ({}));
+    const { plan, catalog } = await duplicateDynamicPlan(firestore, planId, admin.uid, {
+        id: typeof body.id === 'string' ? body.id : undefined,
+        name: typeof body.name === 'string' ? body.name : undefined,
+    });
+    return jsonResponse({
+        success: true,
+        plan,
+        plans: catalog.plans,
+        plansVersion: catalog.plansVersion,
+        message: `Plan duplicated as "${plan.name}"`,
+    }, 201, origin);
+}
+async function handleAdminSetPlanStatus(request, planId, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request);
+    const { plan, catalog } = await setDynamicPlanStatus(firestore, planId, {
+        isActive: typeof body.isActive === 'boolean' ? body.isActive : undefined,
+        archived: typeof body.archived === 'boolean' ? body.archived : undefined,
+    }, admin.uid);
+    return jsonResponse({
+        success: true,
+        plan,
+        plans: catalog.plans,
+        plansVersion: catalog.plansVersion,
+        message: `Plan "${plan.name}" status updated`,
+    }, 200, origin);
+}
+async function handleAdminDeletePlan(request, planId, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const url = new URL(request.url);
+    const archiveOnly = url.searchParams.get('archive') === 'true';
+    const { action, catalog } = await deleteOrArchiveDynamicPlan(firestore, planId, admin.uid, {
+        archiveOnly,
+    });
+    return jsonResponse({
+        success: true,
+        action,
+        plans: catalog.plans,
+        plansVersion: catalog.plansVersion,
+        message: action === 'archived'
+            ? 'Plan is referenced by historical subscriptions and was safely archived'
+            : 'Plan deleted permanently',
+    }, 200, origin);
 }
 async function handleAdminUpdatePlans(request, env, firestore, origin = null) {
     const admin = await authenticateAdmin(request, env, firestore);
@@ -2759,42 +3997,13 @@ async function handleAdminUpdatePlans(request, env, firestore, origin = null) {
     if (!body.plans || !Array.isArray(body.plans) || body.plans.length === 0) {
         throw new AppError('Invalid plans configuration: Array of plans is required', 400);
     }
-    const sanitizedPlans = body.plans.map((p) => {
-        const id = assertRequiredString(p.id, 'plan.id');
-        const name = assertRequiredString(p.name, 'plan.name');
-        const priceINR = assertRequiredNumber(p.priceINR, 'plan.priceINR');
-        if (priceINR < 1) {
-            throw new AppError(`Plan price for ${name} must be at least ₹1`, 400);
-        }
-        const annualPriceINR = typeof p.annualPriceINR === 'number' && p.annualPriceINR >= 1
-            ? p.annualPriceINR
-            : priceINR * 12;
-        const durationDays = typeof p.durationDays === 'number' && p.durationDays > 0 ? p.durationDays : 30;
-        const features = Array.isArray(p.features)
-            ? p.features.filter((f) => typeof f === 'string')
-            : [];
-        return {
-            id,
-            name,
-            priceINR,
-            annualPriceINR,
-            durationDays,
-            features,
-        };
-    });
-    const payload = {
-        plans: sanitizedPlans,
-        updatedAt: new Date().toISOString(),
-        updatedBy: admin.uid,
-    };
-    await firestore.setDocument('system_config/plans', payload);
-    await firestore.setDocument(`subscription_audit_logs/${Date.now()}_plans_update`, {
-        action: 'PLANS_UPDATED',
-        adminUid: admin.uid,
-        plans: sanitizedPlans,
-        timestamp: new Date().toISOString(),
-    });
-    return jsonResponse({ success: true, plans: sanitizedPlans, message: 'Subscription plans updated successfully' }, 200, origin);
+    const catalog = await replaceDynamicPlans(firestore, body.plans, admin.uid);
+    return jsonResponse({
+        success: true,
+        plans: catalog.plans,
+        plansVersion: catalog.plansVersion,
+        message: 'Subscription plans updated successfully',
+    }, 200, origin);
 }
 async function handleAdminTriggerExpiry(request, env, firestore, origin = null) {
     await authenticateAdmin(request, env, firestore);
@@ -2855,7 +4064,7 @@ export default {
         else if (path === '/subscription/webhook') {
             rateLimitResult = await createRateLimiter(env, 'subscription')(request, rateLimitKeys.byIp);
         }
-        else if (path.startsWith('/subscription/') && path !== '/subscription/plans') {
+        else if ((path.startsWith('/subscription/') && path !== '/subscription/plans') || path.startsWith('/backup/')) {
             rateLimitResult = await createRateLimiter(env, 'subscription')(request, rateLimitKeys.byUserId);
         }
         else {
@@ -2907,6 +4116,13 @@ export default {
             if (path === '/subscription/webhook' && method === 'POST') {
                 return await handleRazorpayWebhook(request, env, firestore, allowOrigin);
             }
+            // Backup & Restore daily quota routes (authenticated)
+            if (path === '/backup/quota' && method === 'GET') {
+                return await handleBackupQuotaStatus(request, env, firestore, allowOrigin);
+            }
+            if (path === '/backup/authorize' && method === 'POST') {
+                return await handleBackupAuthorize(request, env, firestore, allowOrigin);
+            }
             // Admin redirect
             if (path === '/admin' && method === 'GET') {
                 const redirectUrl = env.ADMIN_DASHBOARD_URL && env.ADMIN_DASHBOARD_URL.trim().length > 0
@@ -2943,8 +4159,31 @@ export default {
             if (path === '/admin/plans' && method === 'GET') {
                 return await handleAdminGetPlans(request, env, firestore, allowOrigin);
             }
-            if (path === '/admin/plans' && (method === 'PUT' || method === 'POST')) {
+            if (path === '/admin/plans' && method === 'POST') {
+                return await handleAdminCreatePlan(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/plans' && method === 'PUT') {
                 return await handleAdminUpdatePlans(request, env, firestore, allowOrigin);
+            }
+            if (path.startsWith('/admin/plans/')) {
+                const rest = path.substring('/admin/plans/'.length);
+                if (rest.endsWith('/duplicate') && method === 'POST') {
+                    const planId = decodeURIComponent(rest.slice(0, -'/duplicate'.length));
+                    return await handleAdminDuplicatePlan(request, planId, env, firestore, allowOrigin);
+                }
+                if (rest.endsWith('/status') && method === 'PATCH') {
+                    const planId = decodeURIComponent(rest.slice(0, -'/status'.length));
+                    return await handleAdminSetPlanStatus(request, planId, env, firestore, allowOrigin);
+                }
+                const planId = decodeURIComponent(rest);
+                if (planId && !planId.includes('/')) {
+                    if (method === 'PUT') {
+                        return await handleAdminUpdatePlanById(request, planId, env, firestore, allowOrigin);
+                    }
+                    if (method === 'DELETE') {
+                        return await handleAdminDeletePlan(request, planId, env, firestore, allowOrigin);
+                    }
+                }
             }
             if (path === '/admin/audit-logs' && method === 'GET') {
                 return await handleAdminAuditLogs(request, env, firestore, allowOrigin);
@@ -2985,4 +4224,4 @@ export default {
         }));
     },
 };
-export { SubscriptionService, TrialService, PaymentService, ExpiryService, AdminService, AnalyticsService, FirestoreClient, SUBSCRIPTION_PLANS, DEFAULT_TRIAL_DAYS, timingSafeEqualBytes, timingSafeEqualStrings, hexToBytes, verifySignatureConstantTime, rateLimitKeys, };
+export { SubscriptionService, TrialService, BackupQuotaService, PaymentService, ExpiryService, AdminService, AnalyticsService, FirestoreClient, SUBSCRIPTION_PLANS, DEFAULT_TRIAL_DAYS, timingSafeEqualBytes, timingSafeEqualStrings, hexToBytes, verifySignatureConstantTime, rateLimitKeys, };

@@ -82,11 +82,14 @@ export function toFirestoreFields(obj: Record<string, unknown>): Record<string, 
   return fields;
 }
 
-export function fromFirestoreDoc(doc: { name?: string; fields?: Record<string, FirestoreValue> }): Record<string, unknown> {
+export function fromFirestoreDoc(doc: { name?: string; updateTime?: string; fields?: Record<string, FirestoreValue> }): Record<string, unknown> {
   const res: Record<string, unknown> = {};
   if (doc.name) {
     res._id = doc.name.split('/').pop();
     res._path = doc.name;
+  }
+  if (doc.updateTime) {
+    res._updateTime = doc.updateTime;
   }
   const fields = doc.fields || {};
   for (const [k, v] of Object.entries(fields)) {

@@ -1,5 +1,5 @@
 import { FirestoreClient } from '../firebase/firestore';
-import { resolveDynamicPlans } from '../subscription/plans';
+import { resolvePlanCatalogDoc } from '../subscription/plans';
 import { jsonResponse } from '../utils/response';
 import { nowIso } from '../utils/dates';
 
@@ -30,16 +30,17 @@ export async function handleHealth(firestore?: FirestoreClient, origin: string |
 }
 
 export async function handlePlans(firestore?: FirestoreClient, origin: string | null = null): Promise<Response> {
-  const plans = await resolveDynamicPlans(firestore);
+  const catalog = await resolvePlanCatalogDoc(firestore);
+  const activePlans = catalog.plans.filter((p) => p.isActive && !p.archived);
 
   return jsonResponse(
     {
       success: true,
-      plans,
-      trialDurationDays: 7,
+      plans: activePlans,
+      plansVersion: catalog.plansVersion,
+      trialDurationDays: catalog.trialDurationDays,
     },
     200,
     origin
   );
 }
-

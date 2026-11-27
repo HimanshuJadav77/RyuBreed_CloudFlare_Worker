@@ -1,7 +1,7 @@
 import { FirestoreClient } from '../firebase/firestore';
 import { NotFoundError, AppError } from '../utils/errors';
 import { addDays, nowIso, nowUtc } from '../utils/dates';
-import { matchPlanById, resolveDynamicPlans } from '../subscription/plans';
+import { findPlanById, resolveDynamicPlans } from '../subscription/plans';
 
 export class AdminService {
   private firestore: FirestoreClient;
@@ -10,7 +10,7 @@ export class AdminService {
     this.firestore = firestore;
   }
 
-  async listInstitutes(queryText?: string, limit = 50) {
+  async listInstitutes(queryText?: string, limit = 200) {
     const list = await this.firestore.runQuery('institutes', [], limit);
     if (!queryText || queryText.trim().length === 0) {
       return list;
@@ -24,7 +24,7 @@ export class AdminService {
     });
   }
 
-  async listSubscriptions(statusFilter?: string, limit = 50) {
+  async listSubscriptions(statusFilter?: string, limit = 200) {
     const filters = statusFilter && statusFilter !== 'all'
       ? [{ field: 'status', op: 'EQUAL' as const, value: statusFilter }]
       : [];
@@ -44,10 +44,14 @@ export class AdminService {
     planTier: string,
     durationMonths: number,
     reason: string,
-    adminUid: string
+    adminUid: string,
+    durationDaysOverride?: number
   ) {
-    if (durationMonths < 1 || durationMonths > 60) {
-      throw new AppError('Duration must be between 1 and 60 months', 400, 'INVALID_INPUT');
+    if (
+      (durationDaysOverride !== undefined && (durationDaysOverride < 1 || durationDaysOverride > 3650)) ||
+      (durationDaysOverride === undefined && (durationMonths < 1 || durationMonths > 60))
+    ) {
+      throw new AppError('Duration must be between 1 and 60 months (or 1-3650 days)', 400, 'INVALID_INPUT');
     }
 
     const institute = await this.firestore.getDocument<{
@@ -59,13 +63,24 @@ export class AdminService {
       throw new NotFoundError(`Institute ${instituteId} not found`);
     }
 
-    const plans = await resolveDynamicPlans(this.firestore);
-    const matchedPlan = matchPlanById(plans, planTier);
+    const plans = await resolveDynamicPlans(this.firestore, {
+      includeArchived: false,
+      includeInactive: true,
+    });
+    const matchedPlan = findPlanById(plans, planTier, {
+      allowInactiveOrArchived: true,
+      fallbackFirst: true,
+    });
+    if (!matchedPlan) {
+      throw new AppError(`Subscription plan '${planTier}' not found`, 404, 'PLAN_NOT_FOUND');
+    }
+
     const startAt = nowUtc();
-    const durationDays =
-      durationMonths % 12 === 0
-        ? (durationMonths / 12) * 365
-        : Math.round(durationMonths * (matchedPlan.durationDays || 30));
+    const durationDays = durationDaysOverride !== undefined
+      ? Math.round(durationDaysOverride)
+      : (durationMonths % 12 === 0
+          ? (durationMonths / 12) * 365
+          : Math.round(durationMonths * (matchedPlan.durationDays || 30)));
     const endAt = addDays(startAt, durationDays);
     const subscriptionId = `sub_${instituteId}_${Date.now()}`;
     const licenseKey = `LIC-ADMIN-${matchedPlan.id.toUpperCase()}-${Date.now().toString().slice(-6)}`;
@@ -78,17 +93,21 @@ export class AdminService {
             subscriptionId,
             instituteId,
             planId: matchedPlan.id,
+            planVersion: matchedPlan.version,
             planName: matchedPlan.name,
+            planSnapshot: matchedPlan,
             amount: 0,
-            planPriceINR: matchedPlan.priceINR,
-            currency: 'INR',
+            planPrice: matchedPlan.price,
+            planPriceINR: matchedPlan.price,
+            currency: matchedPlan.currency,
+            currencySymbol: matchedPlan.currencySymbol,
             status: 'active',
             startAt: startAt.toISOString(),
             endAt: endAt.toISOString(),
             source: 'admin_manual',
             licenseKey,
             createdBy: adminUid,
-            reason: reason || `Admin plan activation (${durationMonths} months)`,
+            reason: reason || `Admin plan activation (${durationDays} days)`,
             createdAt: nowIso(),
             updatedAt: nowIso(),
           },
@@ -119,6 +138,7 @@ export class AdminService {
           fields: {
             licenseKey,
             planId: matchedPlan.id,
+            planVersion: matchedPlan.version,
             status: 'active',
             isTrial: false,
             activatedAt: startAt.toISOString(),
@@ -128,6 +148,7 @@ export class AdminService {
           updateMask: [
             'licenseKey',
             'planId',
+            'planVersion',
             'status',
             'isTrial',
             'activatedAt',
@@ -144,8 +165,8 @@ export class AdminService {
             instituteId,
             performedBy: adminUid,
             oldValue: institute.subscriptionStatus || 'none',
-            newValue: `${matchedPlan.id}_${durationMonths}m`,
-            reason: reason || `Admin activated ${matchedPlan.name} for ${durationMonths} months`,
+            newValue: `${matchedPlan.id}_${durationDays}d`,
+            reason: reason || `Admin activated ${matchedPlan.name} for ${durationDays} days`,
             timestamp: nowIso(),
           },
         },
@@ -158,6 +179,8 @@ export class AdminService {
       instituteId,
       planId: matchedPlan.id,
       planName: matchedPlan.name,
+      currency: matchedPlan.currency,
+      currencySymbol: matchedPlan.currencySymbol,
       licenseKey,
       status: 'active',
       startAt: startAt.toISOString(),

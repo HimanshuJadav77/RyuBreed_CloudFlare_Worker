@@ -1,8 +1,8 @@
-import { Env, SUBSCRIPTION_PLANS } from '../config';
+import { DynamicPlanDef, Env } from '../config';
 import { FirestoreClient } from '../firebase/firestore';
 import { AppError, ConflictError } from '../utils/errors';
 import { addDays, nowIso, nowUtc } from '../utils/dates';
-import { matchPlanById, resolveDynamicPlans } from './plans';
+import { findPlanById, resolveDynamicPlans } from './plans';
 
 /**
  * Decodes a 64-character hexadecimal signature string into a 32-byte Uint8Array.
@@ -86,20 +86,31 @@ export class PaymentService {
     );
   }
 
-  async getActivePlans(): Promise<typeof SUBSCRIPTION_PLANS> {
-    return (await resolveDynamicPlans(this.firestore)) as typeof SUBSCRIPTION_PLANS;
+  async getActivePlans(): Promise<DynamicPlanDef[]> {
+    return await resolveDynamicPlans(this.firestore, {
+      includeArchived: false,
+      includeInactive: false,
+    });
+  }
+
+  async getAllPlans(): Promise<DynamicPlanDef[]> {
+    return await resolveDynamicPlans(this.firestore, {
+      includeArchived: true,
+      includeInactive: true,
+    });
   }
 
   async createOrder(instituteId: string, planId: string, userUid: string, isAnnual = false) {
     const plans = await this.getActivePlans();
-    const plan = plans.find((p) => p.id === planId) || SUBSCRIPTION_PLANS.find((p) => p.id === planId);
+    const plan = findPlanById(plans, planId, { allowInactiveOrArchived: false, fallbackFirst: false });
     if (!plan) {
-      throw new AppError(`Invalid plan ID: ${planId}`, 400);
+      throw new AppError(`Invalid or inactive plan ID: ${planId}`, 400);
     }
 
-    const effectivePriceINR = isAnnual
-      ? (plan.annualPriceINR || plan.priceINR * 12)
-      : plan.priceINR;
+    const effectivePrice = isAnnual
+      ? (plan.annualPrice || plan.price * 12)
+      : plan.price;
+    const currency = (plan.currency || 'INR').toUpperCase();
 
     if (!this.isConfigured()) {
       return {
@@ -109,13 +120,16 @@ export class PaymentService {
         message:
           'Razorpay payment gateway credentials (RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET) are not configured on the backend. Subscriptions cannot be purchased yet. Please use the 7-day trial or contact institute administration.',
         planId: plan.id,
-        amountINR: effectivePriceINR,
+        amount: effectivePrice,
+        amountINR: effectivePrice,
+        currency,
+        currencySymbol: plan.currencySymbol,
         isAnnual: Boolean(isAnnual),
       };
     }
 
     // Call Razorpay API to generate order
-    const amountInPaise = effectivePriceINR * 100;
+    const amountInSmallestUnit = Math.round(effectivePrice * 100);
     const authHeader = btoa(`${this.env.RAZORPAY_KEY_ID}:${this.env.RAZORPAY_KEY_SECRET}`);
 
     const res = await fetch('https://api.razorpay.com/v1/orders', {
@@ -125,12 +139,13 @@ export class PaymentService {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        amount: amountInPaise,
-        currency: 'INR',
+        amount: amountInSmallestUnit,
+        currency,
         receipt: `rcpt_${instituteId.substring(0, 8)}_${Date.now()}`,
         notes: {
           instituteId,
           planId: plan.id,
+          planVersion: String(plan.version),
           isAnnual: String(Boolean(isAnnual)),
           requestedBy: userUid,
         },
@@ -150,9 +165,11 @@ export class PaymentService {
       orderId: orderData.id,
       instituteId,
       planId: plan.id,
-      amount: effectivePriceINR,
+      planVersion: plan.version,
+      planSnapshot: plan,
+      amount: effectivePrice,
       isAnnual: Boolean(isAnnual),
-      currency: 'INR',
+      currency,
       status: 'created',
       createdAt: nowIso(),
     });
@@ -163,7 +180,8 @@ export class PaymentService {
       orderId: orderData.id,
       keyId: this.env.RAZORPAY_KEY_ID,
       amount: orderData.amount,
-      currency: orderData.currency,
+      currency: orderData.currency || currency,
+      currencySymbol: plan.currencySymbol,
       planId: plan.id,
       planName: plan.name,
       isAnnual: Boolean(isAnnual),
@@ -195,9 +213,9 @@ export class PaymentService {
       };
     }
 
-    // Validate plan exists
-    const plans = await this.getActivePlans();
-    const plan = plans.find((p) => p.id === planId) || SUBSCRIPTION_PLANS.find((p) => p.id === planId);
+    // Validate plan exists (allow active or archived if bound to an existing created order)
+    const plans = await this.getAllPlans();
+    const plan = findPlanById(plans, planId, { allowInactiveOrArchived: true, fallbackFirst: false });
     if (!plan) {
       throw new AppError(`Invalid plan ID: ${planId}`, 400, 'INVALID_PLAN_ID');
     }
@@ -255,14 +273,16 @@ export class PaymentService {
     const orderDoc = await this.firestore.getDocument<{
       planId?: string;
       amount?: number;
+      currency?: string;
       isAnnual?: boolean;
       instituteId?: string;
     }>(`institutes/${instituteId}/subscription_orders/${orderId}`);
 
     const isAnnualOrder = Boolean(orderDoc?.isAnnual);
-    const expectedPriceINR = isAnnualOrder
-      ? (plan.annualPriceINR || plan.priceINR * 12)
-      : plan.priceINR;
+    const expectedPrice = isAnnualOrder
+      ? (plan.annualPrice || plan.price * 12)
+      : plan.price;
+    const currency = (orderDoc?.currency || plan.currency || 'INR').toUpperCase();
 
     if (orderDoc) {
       if (orderDoc.planId && orderDoc.planId !== plan.id) {
@@ -272,9 +292,9 @@ export class PaymentService {
           'PLAN_MISMATCH'
         );
       }
-      if (orderDoc.amount && orderDoc.amount !== expectedPriceINR) {
+      if (orderDoc.amount && orderDoc.amount !== expectedPrice) {
         throw new AppError(
-          `Payment tampering detected: Order amount ₹${orderDoc.amount} does not match expected plan price ₹${expectedPriceINR}`,
+          `Payment tampering detected: Order amount ${orderDoc.amount} does not match expected plan price ${expectedPrice}`,
           400,
           'AMOUNT_MISMATCH'
         );
@@ -320,9 +340,10 @@ export class PaymentService {
               orderId,
               razorpayPaymentId: paymentId,
               planId: plan.id,
-              amount: expectedPriceINR,
+              planVersion: plan.version,
+              amount: expectedPrice,
               isAnnual: isAnnualOrder,
-              currency: 'INR',
+              currency,
               status: 'captured',
               subscriptionId,
               verifiedAt: nowIso(),
@@ -337,10 +358,13 @@ export class PaymentService {
               subscriptionId,
               instituteId,
               planId: plan.id,
+              planVersion: plan.version,
               planName: plan.name,
-              amount: expectedPriceINR,
+              planSnapshot: plan,
+              amount: expectedPrice,
               isAnnual: isAnnualOrder,
-              currency: 'INR',
+              currency,
+              currencySymbol: plan.currencySymbol,
               status: 'active',
               startAt: startAt.toISOString(),
               endAt: endAt.toISOString(),
@@ -378,6 +402,7 @@ export class PaymentService {
             fields: {
               licenseKey,
               planId: plan.id,
+              planVersion: plan.version,
               status: 'active',
               isTrial: false,
               paymentId,
@@ -388,6 +413,7 @@ export class PaymentService {
             updateMask: [
               'licenseKey',
               'planId',
+              'planVersion',
               'status',
               'isTrial',
               'paymentId',
@@ -489,25 +515,33 @@ export class PaymentService {
       const paymentId = paymentEntity?.id;
       const orderId = paymentEntity?.order_id || orderEntity?.id;
       const instituteId = paymentEntity?.notes?.instituteId || orderEntity?.notes?.instituteId;
-      const planId = paymentEntity?.notes?.planId || orderEntity?.notes?.planId || 'core99';
+      const planId = paymentEntity?.notes?.planId || orderEntity?.notes?.planId || '';
 
       if (paymentId && orderId && instituteId) {
         const existingPayment = await this.firestore.getDocument(`subscription_payments/${paymentId}`);
         if (!existingPayment) {
-          const plans = await this.getActivePlans();
-          const plan = matchPlanById(plans, planId);
+          const plans = await this.getAllPlans();
+          const plan = findPlanById(plans, planId, {
+            allowInactiveOrArchived: true,
+            fallbackFirst: true,
+          });
+          if (!plan) {
+            throw new AppError(`Unable to resolve plan '${planId}' for webhook`, 400, 'INVALID_PLAN_ID');
+          }
           const orderDoc = await this.firestore.getDocument<{
             isAnnual?: boolean;
             amount?: number;
+            currency?: string;
           }>(`institutes/${instituteId}/subscription_orders/${orderId}`);
           const isAnnualOrder =
             Boolean(orderDoc?.isAnnual) ||
             paymentEntity?.notes?.isAnnual === 'true' ||
             orderEntity?.notes?.isAnnual === 'true';
-          const effectivePriceINR = orderDoc?.amount ??
+          const effectivePrice = orderDoc?.amount ??
             (typeof paymentEntity?.amount === 'number' && paymentEntity.amount > 0
               ? Math.round(paymentEntity.amount / 100)
-              : (isAnnualOrder ? (plan.annualPriceINR || plan.priceINR * 12) : plan.priceINR));
+              : (isAnnualOrder ? (plan.annualPrice || plan.price * 12) : plan.price));
+          const currency = (orderDoc?.currency || paymentEntity?.currency || plan.currency || 'INR').toUpperCase();
           const durationDays = isAnnualOrder ? 365 : (plan.durationDays || 30);
 
           const startAt = nowUtc();
@@ -525,9 +559,10 @@ export class PaymentService {
                   instituteId,
                   orderId,
                   planId: plan.id,
-                  amount: effectivePriceINR,
+                  planVersion: plan.version,
+                  amount: effectivePrice,
                   isAnnual: isAnnualOrder,
-                  currency: 'INR',
+                  currency,
                   status: 'captured',
                   subscriptionId,
                   source: 'webhook',
@@ -543,10 +578,13 @@ export class PaymentService {
                   subscriptionId,
                   instituteId,
                   planId: plan.id,
+                  planVersion: plan.version,
                   planName: plan.name,
-                  amount: effectivePriceINR,
+                  planSnapshot: plan,
+                  amount: effectivePrice,
                   isAnnual: isAnnualOrder,
-                  currency: 'INR',
+                  currency,
+                  currencySymbol: plan.currencySymbol,
                   status: 'active',
                   startAt: startAt.toISOString(),
                   endAt: endAt.toISOString(),

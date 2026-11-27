@@ -4,8 +4,9 @@ import { FirebaseTokenPayload, verifyFirebaseIdToken } from '../auth/firebase-to
 import { SubscriptionService } from '../subscription/subscription-service';
 import { TrialService } from '../subscription/trial-service';
 import { PaymentService } from '../subscription/payment-service';
+import { BackupOperationType, BackupQuotaService } from '../subscription/backup-quota-service';
 import { jsonResponse } from '../utils/response';
-import { UnauthorizedError, ForbiddenError, AppError } from '../utils/errors';
+import { UnauthorizedError, ForbiddenError } from '../utils/errors';
 import { assertRequiredString, parseJsonBody } from '../utils/validation';
 
 async function authenticateRequest(
@@ -19,13 +20,9 @@ async function authenticateRequest(
   }
 
   const token = authHeader.substring(7).trim();
-  // Pass env for token revocation / account disabled check
   const user = await verifyFirebaseIdToken(token, env.FIREBASE_PROJECT_ID, env);
-
-  // Derive authoritative institute association from verified token
   const instituteId = user.uid;
 
-  // Strict cross-institute IDOR authorization check
   if (
     clientSuppliedInstituteId &&
     clientSuppliedInstituteId.trim().length > 0 &&
@@ -48,7 +45,7 @@ export async function handleSubscriptionStatus(
   const url = new URL(request.url);
   const queryInstId = url.searchParams.get('instituteId') || undefined;
   const { instituteId } = await authenticateRequest(request, env, queryInstId);
-  const service = new SubscriptionService(firestore);
+  const service = new SubscriptionService(firestore, env);
   const status = await service.getSubscriptionStatus(instituteId);
 
   return jsonResponse({ success: true, data: status }, 200, origin);
@@ -67,7 +64,11 @@ export async function handleStartTrial(
     body.instituteId as string | undefined
   );
   const trialService = new TrialService(firestore);
-  const result = await trialService.startAutomaticTrial(instituteId, user.uid);
+  const result = await trialService.startAutomaticTrial(
+    instituteId,
+    user.uid,
+    typeof user.email === 'string' ? user.email : undefined
+  );
 
   return jsonResponse({ success: true, data: result }, 200, origin);
 }
@@ -81,10 +82,49 @@ export async function handleRefreshSubscription(
   const url = new URL(request.url);
   const queryInstId = url.searchParams.get('instituteId') || undefined;
   const { instituteId } = await authenticateRequest(request, env, queryInstId);
-  const service = new SubscriptionService(firestore);
+  const service = new SubscriptionService(firestore, env);
   const status = await service.getSubscriptionStatus(instituteId);
 
   return jsonResponse({ success: true, refreshed: true, data: status }, 200, origin);
+}
+
+export async function handleBackupQuotaStatus(
+  request: Request,
+  env: Env,
+  firestore: FirestoreClient,
+  origin: string | null = null
+): Promise<Response> {
+  const url = new URL(request.url);
+  const queryInstId = url.searchParams.get('instituteId') || undefined;
+  const { instituteId } = await authenticateRequest(request, env, queryInstId);
+  const quotaService = new BackupQuotaService(firestore, env);
+  const quota = await quotaService.getQuotaStatus(instituteId);
+
+  return jsonResponse({ success: true, data: quota }, 200, origin);
+}
+
+export async function handleBackupAuthorize(
+  request: Request,
+  env: Env,
+  firestore: FirestoreClient,
+  origin: string | null = null
+): Promise<Response> {
+  const body = await parseJsonBody(request);
+  const { instituteId } = await authenticateRequest(
+    request,
+    env,
+    body.instituteId as string | undefined
+  );
+  const operation = assertRequiredString(body.operation, 'operation').toLowerCase() as BackupOperationType;
+  const requestId = assertRequiredString(
+    body.requestId ?? request.headers.get('idempotency-key'),
+    'requestId'
+  );
+
+  const quotaService = new BackupQuotaService(firestore, env);
+  const result = await quotaService.authorizeOperation(instituteId, operation, requestId);
+
+  return jsonResponse({ success: true, data: result }, 200, origin);
 }
 
 export async function handleCreateOrder(

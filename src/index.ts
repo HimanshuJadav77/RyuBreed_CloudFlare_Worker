@@ -2,6 +2,7 @@ import { Env, SUBSCRIPTION_PLANS, DEFAULT_TRIAL_DAYS } from './config';
 import { FirestoreClient } from './firebase/firestore';
 import { SubscriptionService } from './subscription/subscription-service';
 import { TrialService } from './subscription/trial-service';
+import { BackupQuotaService } from './subscription/backup-quota-service';
 import {
   PaymentService,
   timingSafeEqualBytes,
@@ -18,6 +19,8 @@ import {
   handleSubscriptionStatus,
   handleStartTrial,
   handleRefreshSubscription,
+  handleBackupQuotaStatus,
+  handleBackupAuthorize,
   handleCreateOrder,
   handleVerifyPayment,
   handleRazorpayWebhook,
@@ -33,6 +36,11 @@ import {
   handleAdminRevokeSubscription,
   handleAdminAuditLogs,
   handleAdminGetPlans,
+  handleAdminCreatePlan,
+  handleAdminUpdatePlanById,
+  handleAdminDuplicatePlan,
+  handleAdminSetPlanStatus,
+  handleAdminDeletePlan,
   handleAdminUpdatePlans,
   handleAdminTriggerExpiry,
 } from './routes/admin-routes';
@@ -98,7 +106,7 @@ export default {
       rateLimitResult = await createRateLimiter(env, 'admin')(request, rateLimitKeys.byUserId);
     } else if (path === '/subscription/webhook') {
       rateLimitResult = await createRateLimiter(env, 'subscription')(request, rateLimitKeys.byIp);
-    } else if (path.startsWith('/subscription/') && path !== '/subscription/plans') {
+    } else if ((path.startsWith('/subscription/') && path !== '/subscription/plans') || path.startsWith('/backup/')) {
       rateLimitResult = await createRateLimiter(env, 'subscription')(request, rateLimitKeys.byUserId);
     } else {
       rateLimitResult = await createRateLimiter(env, 'public')(request, rateLimitKeys.byIp);
@@ -157,6 +165,14 @@ export default {
         return await handleRazorpayWebhook(request, env, firestore, allowOrigin);
       }
 
+      // Backup & Restore daily quota routes (authenticated)
+      if (path === '/backup/quota' && method === 'GET') {
+        return await handleBackupQuotaStatus(request, env, firestore, allowOrigin);
+      }
+      if (path === '/backup/authorize' && method === 'POST') {
+        return await handleBackupAuthorize(request, env, firestore, allowOrigin);
+      }
+
       // Admin redirect
       if (path === '/admin' && method === 'GET') {
         const redirectUrl =
@@ -195,8 +211,31 @@ export default {
       if (path === '/admin/plans' && method === 'GET') {
         return await handleAdminGetPlans(request, env, firestore, allowOrigin);
       }
-      if (path === '/admin/plans' && (method === 'PUT' || method === 'POST')) {
+      if (path === '/admin/plans' && method === 'POST') {
+        return await handleAdminCreatePlan(request, env, firestore, allowOrigin);
+      }
+      if (path === '/admin/plans' && method === 'PUT') {
         return await handleAdminUpdatePlans(request, env, firestore, allowOrigin);
+      }
+      if (path.startsWith('/admin/plans/')) {
+        const rest = path.substring('/admin/plans/'.length);
+        if (rest.endsWith('/duplicate') && method === 'POST') {
+          const planId = decodeURIComponent(rest.slice(0, -'/duplicate'.length));
+          return await handleAdminDuplicatePlan(request, planId, env, firestore, allowOrigin);
+        }
+        if (rest.endsWith('/status') && method === 'PATCH') {
+          const planId = decodeURIComponent(rest.slice(0, -'/status'.length));
+          return await handleAdminSetPlanStatus(request, planId, env, firestore, allowOrigin);
+        }
+        const planId = decodeURIComponent(rest);
+        if (planId && !planId.includes('/')) {
+          if (method === 'PUT') {
+            return await handleAdminUpdatePlanById(request, planId, env, firestore, allowOrigin);
+          }
+          if (method === 'DELETE') {
+            return await handleAdminDeletePlan(request, planId, env, firestore, allowOrigin);
+          }
+        }
       }
       if (path === '/admin/audit-logs' && method === 'GET') {
         return await handleAdminAuditLogs(request, env, firestore, allowOrigin);
@@ -250,6 +289,7 @@ export default {
 export {
   SubscriptionService,
   TrialService,
+  BackupQuotaService,
   PaymentService,
   ExpiryService,
   AdminService,

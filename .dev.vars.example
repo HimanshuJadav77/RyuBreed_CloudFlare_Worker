@@ -23,6 +23,16 @@ ADMIN_DASHBOARD_URL="https://admin.ryubreed.com"
 # Note: Native mobile apps (Android/iOS) and server-to-server calls do not send Origin and are never blocked.
 ALLOWED_ORIGINS="https://academia.ryubreed.com,https://admin.ryubreed.com,http://localhost:3000"
 
+# Environment ("development" | "staging" | "production")
+ENVIRONMENT="development"
+
+# Ed25519 License Signing Key (PKCS8 base64/PEM) & Key ID (mandatory in production)
+LICENSE_SIGNING_PRIVATE_KEY=""
+LICENSE_SIGNING_KEY_ID="ed25519-v1"
+
+# Daily Combined Backup/Restore Limit per Institute (UTC day)
+DEFAULT_BACKUP_RESTORE_DAILY_LIMIT="3"
+
 # Optional: Razorpay Credentials (Leave empty until production keys are acquired)
 RAZORPAY_KEY_ID=""
 RAZORPAY_KEY_SECRET=""

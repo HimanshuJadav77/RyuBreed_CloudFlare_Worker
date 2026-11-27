@@ -1,16 +1,48 @@
+import {
+  AccessMode,
+  DEFAULT_DAILY_BACKUP_RESTORE_LIMIT,
+  DynamicPlanDef,
+  Env,
+  FeatureKey,
+  PlanQuotas,
+  RESTRICTED_ENTITLEMENTS,
+  ScreenKey,
+} from '../config';
 import { FirestoreClient } from '../firebase/firestore';
-import { matchPlanById, resolveDynamicPlans } from './plans';
+import {
+  findPlanById,
+  normalizePlanDef,
+  resolveDynamicPlans,
+  resolvePlanCatalogDoc,
+} from './plans';
+import { SignedLicenseEnvelope, signLicensePayload } from './license-signer';
 import { isPast, nowIso, remainingDays } from '../utils/dates';
 import { NotFoundError } from '../utils/errors';
+
+export interface DailyBackupOpsSummary {
+  dateKey: string;
+  used: number;
+  limit: number;
+  remaining: number;
+  resetAt: string;
+}
 
 export interface AuthoritativeSubscriptionStatus {
   instituteId: string;
   instituteName: string;
   planId: string;
+  planVersion: number;
+  entitlementVersion: string;
   planName: string;
+  description: string;
+  price: number;
+  annualPrice: number;
   planPriceINR: number;
   annualPriceINR: number;
-  status: 'trial' | 'active' | 'expired' | 'revoked' | 'pending' | 'cancelled';
+  currency: string;
+  currencySymbol: string;
+  durationDays: number;
+  status: 'trial' | 'active' | 'expired' | 'revoked' | 'pending' | 'cancelled' | 'unsubscribed';
   isTrial: boolean;
   isValid: boolean;
   startAt: string | null;
@@ -20,49 +52,74 @@ export interface AuthoritativeSubscriptionStatus {
   trialEligible: boolean;
   trialUsed: boolean;
   licenseKey: string | null;
+  quotas: PlanQuotas;
+  screenPermissions: Record<ScreenKey, AccessMode>;
+  featurePermissions: Record<FeatureKey, AccessMode>;
   features: string[];
   serverTimestamp: number;
+  verifiedAt: string;
+  verifiedCalendarDay: string;
+  nextVerificationAt: string;
+  dailyBackupOps: DailyBackupOpsSummary;
+  signedLicense: SignedLicenseEnvelope;
 }
 
 export class SubscriptionService {
   private firestore: FirestoreClient;
+  private env?: Env;
 
-  constructor(firestore: FirestoreClient) {
+  constructor(firestore: FirestoreClient, env?: Env) {
     this.firestore = firestore;
+    this.env = env;
   }
 
   async getSubscriptionStatus(instituteId: string): Promise<AuthoritativeSubscriptionStatus> {
     const institute = await this.firestore.getDocument<{
       name?: string;
+      email?: string;
       ownerUid?: string;
       trialUsed?: boolean;
       trialStartedAt?: string;
       trialEndsAt?: string;
       subscriptionStatus?: string;
-      activeSubscriptionId?: string;
+      activeSubscriptionId?: string | null;
       planTier?: string;
       licenseKey?: string;
+      backupOpsDate?: string;
+      backupOpsCount?: number;
     }>(`institutes/${instituteId}`);
 
     if (!institute) {
       throw new NotFoundError(`Institute with ID ${instituteId} not found`);
     }
 
-    const trialUsed = institute.trialUsed === true;
-    let status = (institute.subscriptionStatus || 'expired') as
+    let trialUsed = institute.trialUsed === true;
+    let status = (institute.subscriptionStatus || (trialUsed ? 'expired' : 'unsubscribed')) as
       | 'trial'
       | 'active'
       | 'expired'
       | 'revoked'
       | 'pending'
-      | 'cancelled';
+      | 'cancelled'
+      | 'unsubscribed';
 
-    let planId = institute.planTier || 'core99';
+    let planId = institute.planTier || '';
     let startAt: string | null = null;
     let endAt: string | null = null;
     let licenseKey = institute.licenseKey || null;
+    let storedPlanSnapshot: DynamicPlanDef | null = null;
 
-    // Check if active subscription record exists
+    // Also inspect trial ledger / email claim if available to prevent repeat trial bypass
+    if (!trialUsed) {
+      const trialDoc = await this.firestore
+        .getDocument<{ trialId?: string }>(`subscription_trials/${instituteId}`)
+        .catch(() => null);
+      if (trialDoc) {
+        trialUsed = true;
+      }
+    }
+
+    // Check active subscription record
     if (institute.activeSubscriptionId) {
       const sub = await this.firestore.getDocument<{
         planId?: string;
@@ -70,23 +127,36 @@ export class SubscriptionService {
         startAt?: string;
         endAt?: string;
         licenseKey?: string;
+        planSnapshot?: Record<string, unknown>;
       }>(`subscriptions/${institute.activeSubscriptionId}`);
 
       if (sub) {
         planId = sub.planId || planId;
-        status = (sub.status as any) || status;
+        status = (sub.status as AuthoritativeSubscriptionStatus['status']) || status;
         startAt = sub.startAt || null;
         endAt = sub.endAt || null;
         licenseKey = sub.licenseKey || licenseKey;
+        if (sub.planSnapshot && typeof sub.planSnapshot === 'object') {
+          storedPlanSnapshot = normalizePlanDef(sub.planSnapshot);
+        }
       }
-    } else if (status === 'trial' || (!trialUsed && !institute.subscriptionStatus)) {
+    } else if (status === 'trial') {
       startAt = institute.trialStartedAt || null;
       endAt = institute.trialEndsAt || null;
-      planId = 'smart199'; // Trials grant full Smart Plan experience
+      if (!planId) {
+        const trialDoc = await this.firestore
+          .getDocument<{ planId?: string; planSnapshot?: Record<string, unknown> }>(
+            `subscription_trials/${instituteId}`
+          )
+          .catch(() => null);
+        if (trialDoc?.planId) planId = trialDoc.planId;
+        if (trialDoc?.planSnapshot) {
+          storedPlanSnapshot = normalizePlanDef(trialDoc.planSnapshot);
+        }
+      }
     }
 
     // Authoritative server-side expiration validation
-    const now = new Date();
     let remaining = 0;
     let isValid = false;
 
@@ -97,7 +167,6 @@ export class SubscriptionService {
       if (isPast(expiryDate)) {
         if (status === 'trial' || status === 'active') {
           status = 'expired';
-          // Immediately mark expired in Firestore to synchronize stale active records
           await this.firestore.setDocument(`institutes/${instituteId}`, {
             subscriptionStatus: 'expired',
             updatedAt: nowIso(),
@@ -119,31 +188,124 @@ export class SubscriptionService {
         isValid = true;
       }
     } else {
-      if (status !== 'revoked') {
-        status = 'expired';
+      if (status !== 'revoked' && status !== 'unsubscribed') {
+        status = trialUsed ? 'expired' : 'unsubscribed';
       }
       isValid = false;
       remaining = 0;
     }
 
-    if (status === 'revoked') {
+    if (status === 'revoked' || status === 'cancelled' || status === 'expired' || status === 'unsubscribed') {
       isValid = false;
       remaining = 0;
     }
 
-    const plans = await resolveDynamicPlans(this.firestore);
-    const matchedPlan = matchPlanById(plans, planId);
-    const planName = status === 'trial'
-      ? `7-Day Free Trial (${matchedPlan.name})`
-      : matchedPlan.name;
+    const catalog = await resolvePlanCatalogDoc(this.firestore);
+    const livePlan =
+      findPlanById(catalog.plans, planId, {
+        allowInactiveOrArchived: true,
+        fallbackFirst: false,
+      }) || storedPlanSnapshot;
+
+    const nowDate = new Date();
+    const y = nowDate.getUTCFullYear();
+    const m = String(nowDate.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(nowDate.getUTCDate()).padStart(2, '0');
+    const verifiedCalendarDay = `${y}-${m}-${d}`;
+    const nextMidnight = new Date(
+      Date.UTC(y, nowDate.getUTCMonth(), nowDate.getUTCDate() + 1, 0, 0, 0, 0)
+    );
+    const nextVerificationAt = nextMidnight.toISOString();
+
+    const resolvedQuotas: PlanQuotas = isValid && livePlan
+      ? {
+          ...livePlan.quotas,
+          dailyBackupRestoreLimit: Math.min(
+            livePlan.quotas.dailyBackupRestoreLimit,
+            DEFAULT_DAILY_BACKUP_RESTORE_LIMIT
+          ),
+        }
+      : { ...RESTRICTED_ENTITLEMENTS.quotas };
+
+    const resolvedScreens = isValid && livePlan
+      ? { ...livePlan.screenPermissions }
+      : { ...RESTRICTED_ENTITLEMENTS.screenPermissions };
+
+    const resolvedFeatures = isValid && livePlan
+      ? { ...livePlan.featurePermissions }
+      : { ...RESTRICTED_ENTITLEMENTS.featurePermissions };
+
+    // Read-only daily backup/restore quota summary (NEVER increments or consumes a slot!)
+    const backupLimit =
+      isValid && resolvedFeatures.cloudSync === 'full' ? resolvedQuotas.dailyBackupRestoreLimit : 0;
+    const backupUsed =
+      institute.backupOpsDate === verifiedCalendarDay
+        ? Math.max(0, Number(institute.backupOpsCount || 0))
+        : 0;
+    const dailyBackupOps: DailyBackupOpsSummary = {
+      dateKey: verifiedCalendarDay,
+      used: backupUsed,
+      limit: backupLimit,
+      remaining: Math.max(0, backupLimit - backupUsed),
+      resetAt: nextVerificationAt,
+    };
+
+    const effectivePlanId = isValid && livePlan ? livePlan.id : (livePlan?.id || '');
+    const effectivePlanVersion = livePlan?.version ?? 1;
+    const entitlementVersion = `${catalog.plansVersion}.${effectivePlanVersion}`;
+    const planName = isValid && livePlan
+      ? (status === 'trial' ? `7-Day Free Trial (${livePlan.name})` : livePlan.name)
+      : (status === 'revoked'
+          ? 'Subscription Revoked'
+          : (status === 'expired' ? 'Subscription Expired' : 'No Active Plan'));
+
+    const price = livePlan?.price ?? 0;
+    const annualPrice = livePlan?.annualPrice ?? 0;
+    const currency = livePlan?.currency ?? 'INR';
+    const currencySymbol = livePlan?.currencySymbol ?? '₹';
+    const durationDays = livePlan?.durationDays ?? 30;
+    const features = isValid && livePlan ? livePlan.features : [];
+    const serverTimestamp = Date.now();
+    const verifiedAt = nowDate.toISOString();
+
+    const canonicalPayload: Record<string, unknown> = {
+      instituteId,
+      planId: effectivePlanId,
+      planVersion: effectivePlanVersion,
+      entitlementVersion,
+      planName,
+      status,
+      isTrial: status === 'trial',
+      isValid,
+      startAt,
+      endAt,
+      validUntil: endAt,
+      licenseKey,
+      quotas: resolvedQuotas,
+      screenPermissions: resolvedScreens,
+      featurePermissions: resolvedFeatures,
+      serverTimestamp,
+      verifiedAt,
+      verifiedCalendarDay,
+    };
+
+    const signedLicense = await signLicensePayload(canonicalPayload, this.env);
 
     return {
       instituteId,
       instituteName: institute.name || 'RyuBreed Institute',
-      planId: matchedPlan.id,
+      planId: effectivePlanId,
+      planVersion: effectivePlanVersion,
+      entitlementVersion,
       planName,
-      planPriceINR: matchedPlan.priceINR,
-      annualPriceINR: matchedPlan.annualPriceINR || matchedPlan.priceINR * 12,
+      description: livePlan?.description || '',
+      price,
+      annualPrice,
+      planPriceINR: price,
+      annualPriceINR: annualPrice,
+      currency,
+      currencySymbol,
+      durationDays,
       status,
       isTrial: status === 'trial',
       isValid,
@@ -151,12 +313,19 @@ export class SubscriptionService {
       endAt,
       validUntil: endAt,
       remainingDays: remaining,
-      trialEligible: !trialUsed,
+      trialEligible: !trialUsed && status !== 'active',
       trialUsed,
       licenseKey,
-      features: matchedPlan.features || [],
-      serverTimestamp: Date.now(),
+      quotas: resolvedQuotas,
+      screenPermissions: resolvedScreens,
+      featurePermissions: resolvedFeatures,
+      features,
+      serverTimestamp,
+      verifiedAt,
+      verifiedCalendarDay,
+      nextVerificationAt,
+      dailyBackupOps,
+      signedLicense,
     };
   }
 }
-

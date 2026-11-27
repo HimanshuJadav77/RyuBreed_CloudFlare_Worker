@@ -6,7 +6,15 @@ import { AdminService } from '../admin/admin-service';
 import { AnalyticsService } from '../admin/analytics-service';
 import { TrialService } from '../subscription/trial-service';
 import { ExpiryService } from '../subscription/expiry-service';
-import { resolveDynamicPlans } from '../subscription/plans';
+import {
+  createDynamicPlan,
+  deleteOrArchiveDynamicPlan,
+  duplicateDynamicPlan,
+  replaceDynamicPlans,
+  resolvePlanCatalogDoc,
+  setDynamicPlanStatus,
+  updateDynamicPlan,
+} from '../subscription/plans';
 import { timingSafeEqualStrings } from '../subscription/payment-service';
 import { jsonResponse } from '../utils/response';
 import { UnauthorizedError, AppError } from '../utils/errors';
@@ -168,7 +176,13 @@ export async function handleAdminActivateSubscription(
 
   const instituteId = assertRequiredString(body.instituteId, 'instituteId');
   const planTier = assertRequiredString(body.planTier ?? body.planId, 'planTier');
-  const durationMonths = assertRequiredNumber(body.durationMonths ?? 12, 'durationMonths', 1);
+  const durationDaysOverride =
+    typeof body.durationDays === 'number' && body.durationDays > 0
+      ? body.durationDays
+      : undefined;
+  const durationMonths = durationDaysOverride !== undefined
+    ? 1
+    : assertRequiredNumber(body.durationMonths ?? 12, 'durationMonths', 1);
   const reason = typeof body.reason === 'string' && body.reason.trim().length > 0
     ? body.reason.trim()
     : 'Admin plan activation';
@@ -180,7 +194,15 @@ export async function handleAdminActivateSubscription(
     admin.uid,
     { instituteId, planTier },
     origin,
-    () => new AdminService(firestore).activateSubscription(instituteId, planTier, durationMonths, reason, admin.uid)
+    () =>
+      new AdminService(firestore).activateSubscription(
+        instituteId,
+        planTier,
+        durationMonths,
+        reason,
+        admin.uid,
+        durationDaysOverride
+      )
   );
 }
 
@@ -250,8 +272,161 @@ export async function handleAdminGetPlans(
   origin: string | null = null
 ): Promise<Response> {
   await authenticateAdmin(request, env, firestore);
-  const plans = await resolveDynamicPlans(firestore);
-  return jsonResponse({ success: true, plans }, 200, origin);
+  const catalog = await resolvePlanCatalogDoc(firestore);
+  return jsonResponse(
+    {
+      success: true,
+      plans: catalog.plans,
+      plansVersion: catalog.plansVersion,
+      trialDurationDays: catalog.trialDurationDays,
+    },
+    200,
+    origin
+  );
+}
+
+export async function handleAdminCreatePlan(
+  request: Request,
+  env: Env,
+  firestore: FirestoreClient,
+  origin: string | null = null
+): Promise<Response> {
+  const admin = await authenticateAdmin(request, env, firestore);
+  const body = await parseJsonBody(request);
+  if (Array.isArray(body.plans)) {
+    const saved = await replaceDynamicPlans(firestore, body.plans, admin.uid);
+    return jsonResponse(
+      {
+        success: true,
+        plans: saved.plans,
+        plansVersion: saved.plansVersion,
+        message: 'Subscription plans updated successfully',
+      },
+      200,
+      origin
+    );
+  }
+  const { plan, catalog } = await createDynamicPlan(firestore, body, admin.uid);
+  return jsonResponse(
+    {
+      success: true,
+      plan,
+      plans: catalog.plans,
+      plansVersion: catalog.plansVersion,
+      message: `Plan "${plan.name}" created successfully`,
+    },
+    201,
+    origin
+  );
+}
+
+export async function handleAdminUpdatePlanById(
+  request: Request,
+  planId: string,
+  env: Env,
+  firestore: FirestoreClient,
+  origin: string | null = null
+): Promise<Response> {
+  const admin = await authenticateAdmin(request, env, firestore);
+  const body = await parseJsonBody(request);
+  const { plan, catalog } = await updateDynamicPlan(firestore, planId, body, admin.uid);
+  return jsonResponse(
+    {
+      success: true,
+      plan,
+      plans: catalog.plans,
+      plansVersion: catalog.plansVersion,
+      message: `Plan "${plan.name}" updated successfully`,
+    },
+    200,
+    origin
+  );
+}
+
+export async function handleAdminDuplicatePlan(
+  request: Request,
+  planId: string,
+  env: Env,
+  firestore: FirestoreClient,
+  origin: string | null = null
+): Promise<Response> {
+  const admin = await authenticateAdmin(request, env, firestore);
+  const body = await parseJsonBody(request).catch(() => ({} as Record<string, unknown>));
+  const { plan, catalog } = await duplicateDynamicPlan(firestore, planId, admin.uid, {
+    id: typeof body.id === 'string' ? body.id : undefined,
+    name: typeof body.name === 'string' ? body.name : undefined,
+  });
+  return jsonResponse(
+    {
+      success: true,
+      plan,
+      plans: catalog.plans,
+      plansVersion: catalog.plansVersion,
+      message: `Plan duplicated as "${plan.name}"`,
+    },
+    201,
+    origin
+  );
+}
+
+export async function handleAdminSetPlanStatus(
+  request: Request,
+  planId: string,
+  env: Env,
+  firestore: FirestoreClient,
+  origin: string | null = null
+): Promise<Response> {
+  const admin = await authenticateAdmin(request, env, firestore);
+  const body = await parseJsonBody(request);
+  const { plan, catalog } = await setDynamicPlanStatus(
+    firestore,
+    planId,
+    {
+      isActive: typeof body.isActive === 'boolean' ? body.isActive : undefined,
+      archived: typeof body.archived === 'boolean' ? body.archived : undefined,
+    },
+    admin.uid
+  );
+  return jsonResponse(
+    {
+      success: true,
+      plan,
+      plans: catalog.plans,
+      plansVersion: catalog.plansVersion,
+      message: `Plan "${plan.name}" status updated`,
+    },
+    200,
+    origin
+  );
+}
+
+export async function handleAdminDeletePlan(
+  request: Request,
+  planId: string,
+  env: Env,
+  firestore: FirestoreClient,
+  origin: string | null = null
+): Promise<Response> {
+  const admin = await authenticateAdmin(request, env, firestore);
+  const url = new URL(request.url);
+  const archiveOnly = url.searchParams.get('archive') === 'true';
+  const { action, catalog } = await deleteOrArchiveDynamicPlan(firestore, planId, admin.uid, {
+    archiveOnly,
+  });
+  return jsonResponse(
+    {
+      success: true,
+      action,
+      plans: catalog.plans,
+      plansVersion: catalog.plansVersion,
+      message:
+        action === 'archived'
+          ? 'Plan is referenced by historical subscriptions and was safely archived'
+          : 'Plan deleted permanently',
+    },
+    200,
+    origin
+  );
 }
 
 export async function handleAdminUpdatePlans(
@@ -266,50 +441,14 @@ export async function handleAdminUpdatePlans(
     throw new AppError('Invalid plans configuration: Array of plans is required', 400);
   }
 
-  const sanitizedPlans = body.plans.map((p: any) => {
-    const id = assertRequiredString(p.id, 'plan.id');
-    const name = assertRequiredString(p.name, 'plan.name');
-    const priceINR = assertRequiredNumber(p.priceINR, 'plan.priceINR');
-    if (priceINR < 1) {
-      throw new AppError(`Plan price for ${name} must be at least ₹1`, 400);
-    }
-    const annualPriceINR =
-      typeof p.annualPriceINR === 'number' && p.annualPriceINR >= 1
-        ? p.annualPriceINR
-        : priceINR * 12;
-    const durationDays =
-      typeof p.durationDays === 'number' && p.durationDays > 0 ? p.durationDays : 30;
-    const features = Array.isArray(p.features)
-      ? p.features.filter((f: any) => typeof f === 'string')
-      : [];
-
-    return {
-      id,
-      name,
-      priceINR,
-      annualPriceINR,
-      durationDays,
-      features,
-    };
-  });
-
-  const payload = {
-    plans: sanitizedPlans,
-    updatedAt: new Date().toISOString(),
-    updatedBy: admin.uid,
-  };
-
-  await firestore.setDocument('system_config/plans', payload);
-
-  await firestore.setDocument(`subscription_audit_logs/${Date.now()}_plans_update`, {
-    action: 'PLANS_UPDATED',
-    adminUid: admin.uid,
-    plans: sanitizedPlans,
-    timestamp: new Date().toISOString(),
-  });
-
+  const catalog = await replaceDynamicPlans(firestore, body.plans, admin.uid);
   return jsonResponse(
-    { success: true, plans: sanitizedPlans, message: 'Subscription plans updated successfully' },
+    {
+      success: true,
+      plans: catalog.plans,
+      plansVersion: catalog.plansVersion,
+      message: 'Subscription plans updated successfully',
+    },
     200,
     origin
   );
