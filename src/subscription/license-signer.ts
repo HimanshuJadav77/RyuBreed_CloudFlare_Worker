@@ -28,7 +28,8 @@ export function toBase64Url(bytes: Uint8Array): string {
 }
 
 export function fromBase64Url(b64u: string): Uint8Array {
-  const normalized = b64u.replace(/-/g, '+').replace(/_/g, '/');
+  const cleaned = b64u.trim().replace(/^["']+|["']+$/g, '').replace(/\s+/g, '');
+  const normalized = cleaned.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
   const padLen = (4 - (normalized.length % 4)) % 4;
   const padded = normalized + '='.repeat(padLen);
   const binary = atob(padded);
@@ -41,9 +42,12 @@ export function fromBase64Url(b64u: string): Uint8Array {
 
 function decodePemOrBase64(raw: string): Uint8Array {
   const cleaned = raw
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
     .replace(/-----BEGIN [^-]+-----/g, '')
     .replace(/-----END [^-]+-----/g, '')
-    .replace(/\s+/g, '');
+    .replace(/\\n/g, '')
+    .replace(/[^A-Za-z0-9+/_-]/g, '');
   return fromBase64Url(cleaned.replace(/\+/g, '-').replace(/\//g, '_'));
 }
 
