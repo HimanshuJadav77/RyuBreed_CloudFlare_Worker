@@ -60,9 +60,10 @@ export class BackupQuotaService {
 
     const planLimit =
       status.quotas?.dailyBackupRestoreLimit ?? this.resolveConfiguredDefaultLimit();
+    const isUnlimited = planLimit < 0 || planLimit >= 999999;
     const limit = status.isValid && status.featurePermissions.cloudSync === 'full'
-      ? Math.max(0, Math.min(planLimit, DEFAULT_DAILY_BACKUP_RESTORE_LIMIT))
-      : 0;
+        ? (isUnlimited ? 999999 : Math.max(0, planLimit))
+        : 0;
 
     const instDoc = await this.firestore.getDocument<{
       backupOpsDate?: string;
@@ -114,7 +115,8 @@ export class BackupQuotaService {
 
     const planLimit =
       status.quotas?.dailyBackupRestoreLimit ?? this.resolveConfiguredDefaultLimit();
-    const limit = Math.max(0, Math.min(planLimit, DEFAULT_DAILY_BACKUP_RESTORE_LIMIT));
+    const isUnlimited = planLimit < 0 || planLimit >= 999999;
+    const limit = isUnlimited ? 999999 : Math.max(0, planLimit);
     if (limit <= 0) {
       throw new ForbiddenError('Cloud backup/restore is not included in your current plan.');
     }
@@ -183,52 +185,52 @@ export class BackupQuotaService {
         update: { name: string; fields: Record<string, unknown>; updateMask?: string[] };
         currentDocument?: { exists?: boolean; updateTime?: string };
       }> = [
-        {
-          currentDocument: usageDoc?._updateTime
-            ? { updateTime: usageDoc._updateTime }
-            : { exists: false },
-          update: {
-            name: usageDocPath,
-            fields: {
-              dateKey,
-              count: nextUsed,
-              limit,
-              lastOperation: operation,
-              lastRequestId: trimmedReqId,
-              updatedAt: nowIso(),
+          {
+            currentDocument: usageDoc?._updateTime
+              ? { updateTime: usageDoc._updateTime }
+              : { exists: false },
+            update: {
+              name: usageDocPath,
+              fields: {
+                dateKey,
+                count: nextUsed,
+                limit,
+                lastOperation: operation,
+                lastRequestId: trimmedReqId,
+                updatedAt: nowIso(),
+              },
             },
           },
-        },
-        {
-          ...(instDoc?._updateTime ? { currentDocument: { updateTime: instDoc._updateTime } } : {}),
-          update: {
-            name: `institutes/${instituteId}`,
-            fields: {
-              backupOpsDate: dateKey,
-              backupOpsCount: nextUsed,
-              backupOpsLimit: limit,
-              updatedAt: nowIso(),
-            },
-            updateMask: ['backupOpsDate', 'backupOpsCount', 'backupOpsLimit', 'updatedAt'],
-          },
-        },
-        {
-          currentDocument: { exists: false },
-          update: {
-            name: idempDocPath,
-            fields: {
-              requestId: trimmedReqId,
-              operation,
-              dateKey,
-              used: nextUsed,
-              limit,
-              remaining,
-              resetAt,
-              createdAt: nowIso(),
+          {
+            ...(instDoc?._updateTime ? { currentDocument: { updateTime: instDoc._updateTime } } : {}),
+            update: {
+              name: `institutes/${instituteId}`,
+              fields: {
+                backupOpsDate: dateKey,
+                backupOpsCount: nextUsed,
+                backupOpsLimit: limit,
+                updatedAt: nowIso(),
+              },
+              updateMask: ['backupOpsDate', 'backupOpsCount', 'backupOpsLimit', 'updatedAt'],
             },
           },
-        },
-      ];
+          {
+            currentDocument: { exists: false },
+            update: {
+              name: idempDocPath,
+              fields: {
+                requestId: trimmedReqId,
+                operation,
+                dateKey,
+                used: nextUsed,
+                limit,
+                remaining,
+                resetAt,
+                createdAt: nowIso(),
+              },
+            },
+          },
+        ];
 
       try {
         await this.firestore.commitBatchWrites(writes);

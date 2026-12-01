@@ -16,6 +16,11 @@ import {
   resolvePlanCatalogDoc,
 } from './plans';
 import { SignedLicenseEnvelope, signLicensePayload } from './license-signer';
+import {
+  EffectiveFeatureAccess,
+  resolveEffectiveEntitlements,
+  resolveFeatureRegistry,
+} from './feature-registry';
 import { isPast, nowIso, remainingDays } from '../utils/dates';
 import { NotFoundError } from '../utils/errors';
 
@@ -43,6 +48,11 @@ export interface AuthoritativeSubscriptionStatus {
   currencySymbol: string;
   durationDays: number;
   status: 'trial' | 'active' | 'expired' | 'revoked' | 'pending' | 'cancelled' | 'unsubscribed';
+  accountStatus?: string;
+  revokedReason?: string | null;
+  cancellationReason?: string | null;
+  revokedAt?: string | null;
+  cancelledAt?: string | null;
   isTrial: boolean;
   isValid: boolean;
   startAt: string | null;
@@ -55,6 +65,7 @@ export interface AuthoritativeSubscriptionStatus {
   quotas: PlanQuotas;
   screenPermissions: Record<ScreenKey, AccessMode>;
   featurePermissions: Record<FeatureKey, AccessMode>;
+  effectiveEntitlements: Record<string, EffectiveFeatureAccess>;
   features: string[];
   serverTimestamp: number;
   verifiedAt: string;
@@ -73,7 +84,10 @@ export class SubscriptionService {
     this.env = env;
   }
 
-  async getSubscriptionStatus(instituteId: string): Promise<AuthoritativeSubscriptionStatus> {
+  async getSubscriptionStatus(
+    instituteId: string,
+    appVersion?: string | null
+  ): Promise<AuthoritativeSubscriptionStatus> {
     const institute = await this.firestore.getDocument<{
       name?: string;
       email?: string;
@@ -87,6 +101,8 @@ export class SubscriptionService {
       licenseKey?: string;
       backupOpsDate?: string;
       backupOpsCount?: number;
+      restrictedFeatures?: Record<string, unknown>;
+      accountStatus?: string;
     }>(`institutes/${instituteId}`);
 
     if (!institute) {
@@ -108,6 +124,10 @@ export class SubscriptionService {
     let endAt: string | null = null;
     let licenseKey = institute.licenseKey || null;
     let storedPlanSnapshot: DynamicPlanDef | null = null;
+    let revokedReason: string | null = null;
+    let cancellationReason: string | null = null;
+    let revokedAt: string | null = null;
+    let cancelledAt: string | null = null;
 
     // Also inspect trial ledger / email claim if available to prevent repeat trial bypass
     if (!trialUsed) {
@@ -127,6 +147,10 @@ export class SubscriptionService {
         startAt?: string;
         endAt?: string;
         licenseKey?: string;
+        revokedReason?: string;
+        cancellationReason?: string;
+        revokedAt?: string;
+        cancelledAt?: string;
         planSnapshot?: Record<string, unknown>;
       }>(`subscriptions/${institute.activeSubscriptionId}`).catch(() => null);
 
@@ -136,6 +160,10 @@ export class SubscriptionService {
         startAt = sub.startAt || null;
         endAt = sub.endAt || null;
         licenseKey = sub.licenseKey || licenseKey;
+        revokedReason = typeof sub.revokedReason === 'string' ? sub.revokedReason : null;
+        cancellationReason = typeof sub.cancellationReason === 'string' ? sub.cancellationReason : null;
+        revokedAt = typeof sub.revokedAt === 'string' ? sub.revokedAt : null;
+        cancelledAt = typeof sub.cancelledAt === 'string' ? sub.cancelledAt : null;
         if (sub.planSnapshot && typeof sub.planSnapshot === 'object') {
           storedPlanSnapshot = normalizePlanDef(sub.planSnapshot);
         }
@@ -225,12 +253,25 @@ export class SubscriptionService {
       remaining = 0;
     }
 
+    const accountStatus = (institute.accountStatus || 'active').toLowerCase();
+    if (accountStatus === 'suspended' || accountStatus === 'archived') {
+      status = 'revoked';
+      isValid = false;
+      remaining = 0;
+    }
+
     const catalog = await resolvePlanCatalogDoc(this.firestore);
+    // Preserve purchased plan terms/entitlements when an active subscription has a stored snapshot;
+    // otherwise resolve dynamically from the current plan catalog (supporting legacy docs).
     const livePlan =
+      (storedPlanSnapshot && storedPlanSnapshot.id.toLowerCase() === planId.toLowerCase()
+        ? storedPlanSnapshot
+        : null) ||
       findPlanById(catalog.plans, planId, {
         allowInactiveOrArchived: true,
         fallbackFirst: false,
-      }) || storedPlanSnapshot;
+      }) ||
+      storedPlanSnapshot;
 
     const nowDate = new Date();
     const y = nowDate.getUTCFullYear();
@@ -252,13 +293,28 @@ export class SubscriptionService {
         }
       : { ...RESTRICTED_ENTITLEMENTS.quotas };
 
-    const resolvedScreens = isValid && livePlan
+    const baseScreens = isValid && livePlan
       ? { ...livePlan.screenPermissions }
       : { ...RESTRICTED_ENTITLEMENTS.screenPermissions };
 
-    const resolvedFeatures = isValid && livePlan
+    const baseFeatures = isValid && livePlan
       ? { ...livePlan.featurePermissions }
       : { ...RESTRICTED_ENTITLEMENTS.featurePermissions };
+
+    const featureRegistry = await resolveFeatureRegistry(this.firestore);
+    const {
+      effectiveEntitlements,
+      effectiveScreens: resolvedScreens,
+      effectiveFeatures: resolvedFeatures,
+    } = resolveEffectiveEntitlements({
+      registry: featureRegistry,
+      screenPermissions: baseScreens,
+      featurePermissions: baseFeatures,
+      quotas: resolvedQuotas,
+      instituteRestrictions: institute.restrictedFeatures || null,
+      appVersion: appVersion || null,
+      isSubscriptionValid: isValid,
+    });
 
     // Read-only daily backup/restore quota summary (NEVER increments or consumes a slot!)
     const backupLimit =
@@ -300,6 +356,11 @@ export class SubscriptionService {
       entitlementVersion,
       planName,
       status,
+      accountStatus,
+      revokedReason,
+      cancellationReason,
+      revokedAt,
+      cancelledAt,
       isTrial: status === 'trial',
       isValid,
       startAt,
@@ -309,6 +370,7 @@ export class SubscriptionService {
       quotas: resolvedQuotas,
       screenPermissions: resolvedScreens,
       featurePermissions: resolvedFeatures,
+      effectiveEntitlements,
       serverTimestamp,
       verifiedAt,
       verifiedCalendarDay,
@@ -332,6 +394,11 @@ export class SubscriptionService {
       currencySymbol,
       durationDays,
       status,
+      accountStatus,
+      revokedReason,
+      cancellationReason,
+      revokedAt,
+      cancelledAt,
       isTrial: status === 'trial',
       isValid,
       startAt,
@@ -344,6 +411,7 @@ export class SubscriptionService {
       quotas: resolvedQuotas,
       screenPermissions: resolvedScreens,
       featurePermissions: resolvedFeatures,
+      effectiveEntitlements,
       features,
       serverTimestamp,
       verifiedAt,

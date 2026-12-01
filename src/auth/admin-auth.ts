@@ -27,7 +27,13 @@ export async function verifyAdminUser(
     `admin_users/${uid}`
   );
 
-  if (adminDoc && adminDoc.active === true && adminDoc.role === 'admin') {
+  const allowedRoles = ['super_admin', 'admin', 'support', 'read_only'];
+  if (
+    adminDoc &&
+    adminDoc.active === true &&
+    typeof adminDoc.role === 'string' &&
+    allowedRoles.includes(adminDoc.role.trim().toLowerCase())
+  ) {
     return true;
   }
 

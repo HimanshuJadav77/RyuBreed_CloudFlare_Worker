@@ -332,6 +332,47 @@ export function sanitizePlanPayload(
     throw new AppError('Plan durationDays must be between 1 and 3650', 400, 'INVALID_DURATION');
   }
 
+  // Reject arbitrary routes or unknown screen/feature keys/actions
+  if (input.routes !== undefined || input.route_key !== undefined) {
+    throw new AppError('Arbitrary routes cannot be configured on plans', 400, 'INVALID_PLAN_FIELD');
+  }
+  const allowedModes = new Set(['full', 'read_only', 'readonly', 'locked']);
+  if (input.screenPermissions && typeof input.screenPermissions === 'object') {
+    for (const [k, v] of Object.entries(input.screenPermissions as Record<string, unknown>)) {
+      if (!(SCREEN_KEYS as readonly string[]).includes(k)) {
+        throw new AppError(`Unknown screen permission key: ${k}`, 400, 'INVALID_SCREEN_KEY');
+      }
+      if (typeof v !== 'string' || !allowedModes.has(v.trim().toLowerCase())) {
+        throw new AppError(`Invalid access mode for screen ${k}: ${String(v)}`, 400, 'INVALID_ACCESS_MODE');
+      }
+    }
+  }
+  if (input.featurePermissions && typeof input.featurePermissions === 'object') {
+    for (const [k, v] of Object.entries(input.featurePermissions as Record<string, unknown>)) {
+      if (!(FEATURE_KEYS as readonly string[]).includes(k)) {
+        throw new AppError(`Unknown feature permission key: ${k}`, 400, 'INVALID_FEATURE_KEY');
+      }
+      if (typeof v !== 'string' || !allowedModes.has(v.trim().toLowerCase())) {
+        throw new AppError(`Invalid access mode for feature ${k}: ${String(v)}`, 400, 'INVALID_ACCESS_MODE');
+      }
+    }
+  }
+  const rawQuotas = (input.quotas && typeof input.quotas === 'object' ? input.quotas : input) as Record<string, unknown>;
+  for (const qKey of ['maxStudents', 'maxBatches', 'maxStaff'] as const) {
+    if (rawQuotas[qKey] !== undefined) {
+      const n = Number(rawQuotas[qKey]);
+      if (!Number.isFinite(n) || (n < -1)) {
+        throw new AppError(`Invalid quota value for ${qKey}: must be >= 0 or -1 for Unlimited`, 400, 'INVALID_QUOTA');
+      }
+    }
+  }
+  if (rawQuotas.dailyBackupRestoreLimit !== undefined) {
+    const b = Number(rawQuotas.dailyBackupRestoreLimit);
+    if (!Number.isFinite(b) || b < 0 || b > 100) {
+      throw new AppError('dailyBackupRestoreLimit must be between 0 and 100', 400, 'INVALID_QUOTA');
+    }
+  }
+
   const now = nowIso();
   const merged = normalizePlanDef(
     {

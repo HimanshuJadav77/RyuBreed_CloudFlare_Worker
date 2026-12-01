@@ -36,6 +36,21 @@ async function authenticateRequest(
   return { user, instituteId };
 }
 
+async function assertInstituteOperational(
+  firestore: FirestoreClient,
+  instituteId: string
+): Promise<void> {
+  const inst = await firestore
+    .getDocument<{ accountStatus?: string }>(`institutes/${instituteId}`)
+    .catch(() => null);
+  const accStatus = (inst?.accountStatus || 'active').toLowerCase();
+  if (accStatus === 'suspended' || accStatus === 'archived') {
+    throw new ForbiddenError(
+      `Institute account is ${accStatus}. Operational actions are blocked.`
+    );
+  }
+}
+
 export async function handleSubscriptionStatus(
   request: Request,
   env: Env,
@@ -44,9 +59,11 @@ export async function handleSubscriptionStatus(
 ): Promise<Response> {
   const url = new URL(request.url);
   const queryInstId = url.searchParams.get('instituteId') || undefined;
+  const appVersion =
+    url.searchParams.get('appVersion') || request.headers.get('X-App-Version');
   const { instituteId } = await authenticateRequest(request, env, queryInstId);
   const service = new SubscriptionService(firestore, env);
-  const status = await service.getSubscriptionStatus(instituteId);
+  const status = await service.getSubscriptionStatus(instituteId, appVersion);
 
   return jsonResponse({ success: true, data: status }, 200, origin);
 }
@@ -63,6 +80,7 @@ export async function handleStartTrial(
     env,
     body.instituteId as string | undefined
   );
+  await assertInstituteOperational(firestore, instituteId);
   const trialService = new TrialService(firestore);
   const result = await trialService.startAutomaticTrial(
     instituteId,
@@ -81,9 +99,11 @@ export async function handleRefreshSubscription(
 ): Promise<Response> {
   const url = new URL(request.url);
   const queryInstId = url.searchParams.get('instituteId') || undefined;
+  const appVersion =
+    url.searchParams.get('appVersion') || request.headers.get('X-App-Version');
   const { instituteId } = await authenticateRequest(request, env, queryInstId);
   const service = new SubscriptionService(firestore, env);
-  const status = await service.getSubscriptionStatus(instituteId);
+  const status = await service.getSubscriptionStatus(instituteId, appVersion);
 
   return jsonResponse({ success: true, refreshed: true, data: status }, 200, origin);
 }
@@ -115,6 +135,7 @@ export async function handleBackupAuthorize(
     env,
     body.instituteId as string | undefined
   );
+  await assertInstituteOperational(firestore, instituteId);
   const operation = assertRequiredString(body.operation, 'operation').toLowerCase() as BackupOperationType;
   const requestId = assertRequiredString(
     body.requestId ?? request.headers.get('idempotency-key'),
@@ -139,6 +160,7 @@ export async function handleCreateOrder(
     env,
     body.instituteId as string | undefined
   );
+  await assertInstituteOperational(firestore, instituteId);
   const planId = assertRequiredString(body.planId, 'planId');
   const isAnnual = Boolean(body.isAnnual);
 

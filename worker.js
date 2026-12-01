@@ -1211,7 +1211,11 @@ async function verifyAdminUser(uid, env, firestore) {
     }
     // 2. Query admin_users/{uid} in Firestore
     const adminDoc = await firestore.getDocument(`admin_users/${uid}`);
-    if (adminDoc && adminDoc.active === true && adminDoc.role === 'admin') {
+    const allowedRoles = ['super_admin', 'admin', 'support', 'read_only'];
+    if (adminDoc &&
+        adminDoc.active === true &&
+        typeof adminDoc.role === 'string' &&
+        allowedRoles.includes(adminDoc.role.trim().toLowerCase())) {
         return true;
     }
     throw new ForbiddenError('Administrator permissions required for this operation');
@@ -1467,6 +1471,46 @@ function sanitizePlanPayload(input, existing, defaultOrder = 1) {
     if (!Number.isFinite(durationDays) || durationDays < 1 || durationDays > 3650) {
         throw new AppError('Plan durationDays must be between 1 and 3650', 400, 'INVALID_DURATION');
     }
+    // Reject arbitrary routes or unknown screen/feature keys/actions
+    if (input.routes !== undefined || input.route_key !== undefined) {
+        throw new AppError('Arbitrary routes cannot be configured on plans', 400, 'INVALID_PLAN_FIELD');
+    }
+    const allowedModes = new Set(['full', 'read_only', 'readonly', 'locked']);
+    if (input.screenPermissions && typeof input.screenPermissions === 'object') {
+        for (const [k, v] of Object.entries(input.screenPermissions)) {
+            if (!SCREEN_KEYS.includes(k)) {
+                throw new AppError(`Unknown screen permission key: ${k}`, 400, 'INVALID_SCREEN_KEY');
+            }
+            if (typeof v !== 'string' || !allowedModes.has(v.trim().toLowerCase())) {
+                throw new AppError(`Invalid access mode for screen ${k}: ${String(v)}`, 400, 'INVALID_ACCESS_MODE');
+            }
+        }
+    }
+    if (input.featurePermissions && typeof input.featurePermissions === 'object') {
+        for (const [k, v] of Object.entries(input.featurePermissions)) {
+            if (!FEATURE_KEYS.includes(k)) {
+                throw new AppError(`Unknown feature permission key: ${k}`, 400, 'INVALID_FEATURE_KEY');
+            }
+            if (typeof v !== 'string' || !allowedModes.has(v.trim().toLowerCase())) {
+                throw new AppError(`Invalid access mode for feature ${k}: ${String(v)}`, 400, 'INVALID_ACCESS_MODE');
+            }
+        }
+    }
+    const rawQuotas = (input.quotas && typeof input.quotas === 'object' ? input.quotas : input);
+    for (const qKey of ['maxStudents', 'maxBatches', 'maxStaff']) {
+        if (rawQuotas[qKey] !== undefined) {
+            const n = Number(rawQuotas[qKey]);
+            if (!Number.isFinite(n) || (n < -1)) {
+                throw new AppError(`Invalid quota value for ${qKey}: must be >= 0 or -1 for Unlimited`, 400, 'INVALID_QUOTA');
+            }
+        }
+    }
+    if (rawQuotas.dailyBackupRestoreLimit !== undefined) {
+        const b = Number(rawQuotas.dailyBackupRestoreLimit);
+        if (!Number.isFinite(b) || b < 0 || b > 100) {
+            throw new AppError('dailyBackupRestoreLimit must be between 0 and 100', 400, 'INVALID_QUOTA');
+        }
+    }
     const now = nowIso();
     const merged = normalizePlanDef({
         ...existing,
@@ -1644,6 +1688,963 @@ async function replaceDynamicPlans(firestore, rawPlans, adminUid) {
     return persistPlanCatalog(firestore, sanitizedPlans, catalog.plansVersion + 1, adminUid, 'PLANS_UPDATED', { plansCount: sanitizedPlans.length });
 }
 
+// === src/subscription/feature-registry.ts ===
+const ALWAYS_ACCESSIBLE_ROUTES = ['/profile', '/subscription'];
+const CANONICAL_FEATURES = [
+    // Screens (11)
+    {
+        feature_id: 'dashboard',
+        feature_name: 'Dashboard',
+        category: 'core',
+        route_key: '/',
+        feature_type: 'screen',
+        supported_actions: ['view'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'students',
+        feature_name: 'Students',
+        category: 'operations',
+        route_key: '/students',
+        feature_type: 'screen',
+        supported_actions: ['view', 'create', 'edit', 'delete', 'export'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'batches',
+        feature_name: 'Batches',
+        category: 'operations',
+        route_key: '/batches',
+        feature_type: 'screen',
+        supported_actions: ['view', 'create', 'edit', 'delete'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'attendance',
+        feature_name: 'Attendance',
+        category: 'operations',
+        route_key: '/attendance',
+        feature_type: 'screen',
+        supported_actions: ['view', 'create', 'edit', 'export'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'fees',
+        feature_name: 'Fees',
+        category: 'operations',
+        route_key: '/fees',
+        feature_type: 'screen',
+        supported_actions: ['view', 'create', 'edit', 'export'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'academics',
+        feature_name: 'Academics',
+        category: 'academics',
+        route_key: '/academics',
+        feature_type: 'screen',
+        supported_actions: ['view', 'create', 'edit', 'delete'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'notices',
+        feature_name: 'Notices',
+        category: 'communication',
+        route_key: '/notices',
+        feature_type: 'screen',
+        supported_actions: ['view', 'create', 'edit', 'delete'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'reports',
+        feature_name: 'Reports',
+        category: 'reports',
+        route_key: '/reports',
+        feature_type: 'screen',
+        supported_actions: ['view', 'export'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'staff',
+        feature_name: 'Staff',
+        category: 'administration',
+        route_key: '/staff',
+        feature_type: 'screen',
+        supported_actions: ['view', 'create', 'edit', 'delete'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'scheduling',
+        feature_name: 'Scheduling',
+        category: 'operations',
+        route_key: '/scheduling',
+        feature_type: 'screen',
+        supported_actions: ['view', 'create', 'edit', 'delete'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'settings',
+        feature_name: 'Settings',
+        category: 'administration',
+        route_key: '/settings',
+        feature_type: 'screen',
+        supported_actions: ['view', 'edit', 'export'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    // Features (12)
+    {
+        feature_id: 'cloudSync',
+        feature_name: 'Cloud Synchronization',
+        category: 'sync',
+        route_key: null,
+        feature_type: 'feature',
+        supported_actions: ['view', 'create', 'edit', 'export'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'multiDevice',
+        feature_name: 'Multi-Device Access',
+        category: 'sync',
+        route_key: null,
+        feature_type: 'feature',
+        supported_actions: ['view'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'feeStructures',
+        feature_name: 'Batch Fee Structures',
+        category: 'operations',
+        route_key: '/fees',
+        feature_type: 'feature',
+        supported_actions: ['view', 'create', 'edit', 'delete'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'pdfReceipts',
+        feature_name: 'Custom Fee Receipts',
+        category: 'reports',
+        route_key: '/fees',
+        feature_type: 'feature',
+        supported_actions: ['view', 'export'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'homework',
+        feature_name: 'Homework & Submissions',
+        category: 'academics',
+        route_key: '/academics',
+        feature_type: 'feature',
+        supported_actions: ['view', 'create', 'edit', 'delete'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'tests',
+        feature_name: 'Tests & Medal Rank Lists',
+        category: 'academics',
+        route_key: '/academics',
+        feature_type: 'feature',
+        supported_actions: ['view', 'create', 'edit', 'delete'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'studyMaterials',
+        feature_name: 'Study Material Library',
+        category: 'academics',
+        route_key: '/academics',
+        feature_type: 'feature',
+        supported_actions: ['view', 'create', 'delete'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'lessonPlans',
+        feature_name: 'Chapters & Lesson Plans',
+        category: 'academics',
+        route_key: '/academics',
+        feature_type: 'feature',
+        supported_actions: ['view', 'create', 'edit', 'delete'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'whatsappReports',
+        feature_name: 'Automated WhatsApp Reports',
+        category: 'communication',
+        route_key: '/reports',
+        feature_type: 'feature',
+        supported_actions: ['view', 'export'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'advancedPdfReports',
+        feature_name: 'Institute Performance PDF Reports',
+        category: 'reports',
+        route_key: '/reports',
+        feature_type: 'feature',
+        supported_actions: ['view', 'export'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'studentIdCards',
+        feature_name: 'Student ID Card Generator',
+        category: 'administration',
+        route_key: '/students',
+        feature_type: 'feature',
+        supported_actions: ['view', 'export'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+    {
+        feature_id: 'meritCertificates',
+        feature_name: 'Academic Merit Certificates',
+        category: 'reports',
+        route_key: '/reports',
+        feature_type: 'feature',
+        supported_actions: ['view', 'export'],
+        enabled: true,
+        minimum_app_version: '1.0.0',
+    },
+];
+function isKnownFeatureId(featureId) {
+    return (SCREEN_KEYS.includes(featureId) ||
+        FEATURE_KEYS.includes(featureId));
+}
+/**
+ * Compares dotted semantic version strings (`a < b` returns -1, `a == b` 0, `a > b` 1).
+ */
+function compareSemver(a, b) {
+    const pa = a.split('+')[0].split('-')[0].split('.').map((n) => parseInt(n, 10) || 0);
+    const pb = b.split('+')[0].split('-')[0].split('.').map((n) => parseInt(n, 10) || 0);
+    const len = Math.max(pa.length, pb.length, 3);
+    for (let i = 0; i < len; i++) {
+        const va = pa[i] ?? 0;
+        const vb = pb[i] ?? 0;
+        if (va < vb)
+            return -1;
+        if (va > vb)
+            return 1;
+    }
+    return 0;
+}
+async function resolveFeatureRegistry(firestore) {
+    let overrides = {};
+    if (firestore) {
+        try {
+            const doc = await firestore.getDocument('system_config/features');
+            if (doc?.features && typeof doc.features === 'object') {
+                overrides = doc.features;
+            }
+        }
+        catch {
+            // Fail open to canonical defaults on read error
+        }
+    }
+    return CANONICAL_FEATURES.map((base) => {
+        const ov = overrides[base.feature_id];
+        if (!ov || typeof ov !== 'object') {
+            return { ...base, supported_actions: [...base.supported_actions] };
+        }
+        return {
+            ...base,
+            supported_actions: [...base.supported_actions],
+            feature_name: typeof ov.feature_name === 'string' && ov.feature_name.trim().length > 0
+                ? ov.feature_name.trim()
+                : base.feature_name,
+            enabled: typeof ov.enabled === 'boolean' ? ov.enabled : base.enabled,
+            minimum_app_version: typeof ov.minimum_app_version === 'string' && ov.minimum_app_version.trim().length > 0
+                ? ov.minimum_app_version.trim()
+                : base.minimum_app_version,
+        };
+    });
+}
+function isValidSemver(version) {
+    return /^\d+\.\d+\.\d+$/.test(version.trim());
+}
+async function updateGlobalFeatureOverrides(firestore, updates, adminUid) {
+    const existingDoc = await firestore
+        .getDocument('system_config/features')
+        .catch(() => null);
+    const previousValue = {
+        ...(existingDoc?.features || {}),
+    };
+    const merged = {
+        ...previousValue,
+    };
+    const updatedKeys = [];
+    for (const [featureId, patch] of Object.entries(updates)) {
+        if (!isKnownFeatureId(featureId)) {
+            throw new AppError(`Unknown feature ID: ${featureId}`, 400, 'INVALID_FEATURE_ID');
+        }
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+            throw new AppError(`Invalid update payload for feature: ${featureId}`, 400, 'INVALID_INPUT');
+        }
+        const patchRecord = patch;
+        if (patchRecord.route_key !== undefined) {
+            throw new AppError('Route keys are immutable and cannot be modified remotely', 400, 'IMMUTABLE_FIELD');
+        }
+        if (patchRecord.supported_actions !== undefined) {
+            const def = CANONICAL_FEATURES.find((f) => f.feature_id === featureId);
+            const allowed = def ? def.supported_actions : [];
+            if (!Array.isArray(patchRecord.supported_actions) ||
+                patchRecord.supported_actions.some((a) => !allowed.includes(String(a)))) {
+                throw new AppError(`Unsupported action in supported_actions for ${featureId}`, 400, 'UNSUPPORTED_ACTION');
+            }
+        }
+        if (patch.minimum_app_version !== undefined) {
+            if (typeof patch.minimum_app_version !== 'string' || !isValidSemver(patch.minimum_app_version)) {
+                throw new AppError(`Invalid minimum_app_version for ${featureId}: expected semantic version X.Y.Z`, 400, 'INVALID_VERSION');
+            }
+        }
+        const prev = merged[featureId] || {};
+        merged[featureId] = {
+            ...prev,
+            ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
+            ...(typeof patch.feature_name === 'string' && patch.feature_name.trim().length > 0
+                ? { feature_name: patch.feature_name.trim() }
+                : {}),
+            ...(typeof patch.minimum_app_version === 'string'
+                ? { minimum_app_version: patch.minimum_app_version.trim() }
+                : {}),
+        };
+        updatedKeys.push(featureId);
+    }
+    await firestore.setDocument('system_config/features', {
+        features: merged,
+        updatedAt: nowIso(),
+        updatedBy: adminUid,
+    });
+    const features = await resolveFeatureRegistry(firestore);
+    return {
+        features,
+        previousValue,
+        newValue: merged,
+        updatedKeys,
+    };
+}
+function normalizeInstituteRestriction(raw) {
+    if (raw === true) {
+        return { restricted: true, reason: 'restricted_by_admin' };
+    }
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+        return { restricted: true, reason: raw.trim() };
+    }
+    if (raw && typeof raw === 'object') {
+        const obj = raw;
+        const restricted = obj.restricted === true;
+        const expiresAt = typeof obj.expiresAt === 'string' && obj.expiresAt.trim().length > 0
+            ? obj.expiresAt.trim()
+            : null;
+        if (restricted && expiresAt) {
+            const expMs = Date.parse(expiresAt);
+            if (Number.isFinite(expMs) && expMs <= Date.now()) {
+                // Temporary restriction expired: restore only manual restriction
+                return { restricted: false, expiresAt };
+            }
+        }
+        const reason = typeof obj.reason === 'string' && obj.reason.trim().length > 0
+            ? obj.reason.trim()
+            : undefined;
+        return {
+            restricted,
+            reason,
+            ...(expiresAt ? { expiresAt } : {}),
+            ...(typeof obj.createdBy === 'string' ? { createdBy: obj.createdBy } : {}),
+            ...(typeof obj.createdAt === 'string' ? { createdAt: obj.createdAt } : {}),
+        };
+    }
+    return { restricted: false };
+}
+function actionsForAccessMode(supported, mode) {
+    if (mode === 'full')
+        return [...supported];
+    if (mode === 'read_only')
+        return supported.includes('view') ? ['view'] : [];
+    return [];
+}
+function quotaForFeature(featureId, quotas) {
+    if (featureId === 'students') {
+        return {
+            limit: quotas.maxStudents,
+            unlimited: quotas.maxStudents < 0 || quotas.maxStudents >= 999999,
+        };
+    }
+    if (featureId === 'batches') {
+        return {
+            limit: quotas.maxBatches,
+            unlimited: quotas.maxBatches < 0 || quotas.maxBatches >= 999999,
+        };
+    }
+    if (featureId === 'staff') {
+        return {
+            limit: quotas.maxStaff,
+            unlimited: quotas.maxStaff < 0 || quotas.maxStaff >= 999999,
+        };
+    }
+    if (featureId === 'cloudSync') {
+        return {
+            limit: quotas.dailyBackupRestoreLimit,
+            unlimited: false,
+        };
+    }
+    return undefined;
+}
+/**
+ * Resolves effective feature & screen entitlements using strict precedence:
+ * 1. App/platform compatibility (`minimum_app_version`)
+ * 2. Global feature enablement (`system_config/features`)
+ * 3. Plan entitlement (`screenPermissions` / `featurePermissions`)
+ * 4. Institute-specific admin restriction (`institutes/{id}.restrictedFeatures`)
+ * 5. User permissions (reserved hook)
+ */
+function resolveEffectiveEntitlements(params) {
+    const { registry, screenPermissions, featurePermissions, quotas, instituteRestrictions, appVersion, isSubscriptionValid, } = params;
+    const effectiveEntitlements = {};
+    const effectiveScreens = { ...screenPermissions };
+    const effectiveFeatures = { ...featurePermissions };
+    for (const def of registry) {
+        const id = def.feature_id;
+        const planAllowed = def.feature_type === 'screen'
+            ? (screenPermissions[id] ?? 'locked')
+            : (featurePermissions[id] ?? 'locked');
+        const globallyEnabled = def.enabled !== false;
+        const instRest = instituteRestrictions
+            ? normalizeInstituteRestriction(instituteRestrictions[id])
+            : { restricted: false };
+        let effectiveAccess = planAllowed;
+        let restrictionReason = null;
+        // 1. App/platform compatibility
+        if (appVersion && appVersion.trim().length > 0 && compareSemver(appVersion.trim(), def.minimum_app_version) < 0) {
+            effectiveAccess = 'locked';
+            restrictionReason = 'app_update_required';
+        }
+        // 2. Global feature enablement
+        else if (!globallyEnabled) {
+            effectiveAccess = 'locked';
+            restrictionReason = 'globally_disabled';
+        }
+        // 4. Institute-specific admin restriction overrides plan access
+        else if (instRest.restricted) {
+            effectiveAccess = 'locked';
+            restrictionReason = instRest.reason || 'restricted_by_admin';
+        }
+        // 3. Plan entitlement / subscription status
+        else if (planAllowed === 'locked') {
+            restrictionReason = isSubscriptionValid ? 'plan_excluded' : 'subscription_required';
+        }
+        else if (planAllowed === 'read_only') {
+            restrictionReason = isSubscriptionValid ? 'plan_read_only' : 'subscription_read_only';
+        }
+        if (def.feature_type === 'screen' && SCREEN_KEYS.includes(id)) {
+            effectiveScreens[id] = effectiveAccess;
+        }
+        else if (def.feature_type === 'feature' && FEATURE_KEYS.includes(id)) {
+            effectiveFeatures[id] = effectiveAccess;
+        }
+        const quota = quotaForFeature(id, quotas);
+        effectiveEntitlements[id] = {
+            feature_id: id,
+            plan_allowed: planAllowed,
+            globally_enabled: globallyEnabled,
+            institute_restricted: instRest.restricted,
+            effective_access: effectiveAccess,
+            allowed_actions: actionsForAccessMode(def.supported_actions, effectiveAccess),
+            restriction_reason: restrictionReason,
+            ...(quota ? { quota } : {}),
+        };
+    }
+    return {
+        effectiveEntitlements,
+        effectiveScreens,
+        effectiveFeatures,
+    };
+}
+
+// === src/subscription/app-config.ts ===
+const ESSENTIAL_MAINTENANCE_ROUTES = ['/profile', '/subscription', '/settings'];
+const REGISTERED_APP_CONFIG_KEYS = new Set([
+    'minimumSupportedAppVersion',
+    'latestRecommendedAppVersion',
+    'maintenanceMode',
+    'maintenanceMessage',
+    'supportEmail',
+    'supportPhone',
+    'helpUrl',
+    'defaultDailyBackupLimit',
+]);
+const DEFAULT_APP_CONFIG = {
+    minimumSupportedAppVersion: '1.0.0',
+    latestRecommendedAppVersion: '1.0.0',
+    maintenanceMode: false,
+    maintenanceMessage: '',
+    supportEmail: '',
+    supportPhone: '',
+    helpUrl: '',
+    defaultDailyBackupLimit: DEFAULT_DAILY_BACKUP_RESTORE_LIMIT,
+    essentialMaintenanceRoutes: ESSENTIAL_MAINTENANCE_ROUTES,
+};
+function isValidHttpUrl(val) {
+    try {
+        const parsed = new URL(val);
+        return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    }
+    catch {
+        return false;
+    }
+}
+async function resolveAppConfig(firestore) {
+    if (!firestore)
+        return { ...DEFAULT_APP_CONFIG };
+    try {
+        const doc = await firestore.getDocument('system_config/app_config');
+        if (!doc)
+            return { ...DEFAULT_APP_CONFIG };
+        return {
+            minimumSupportedAppVersion: typeof doc.minimumSupportedAppVersion === 'string' && isValidSemver(doc.minimumSupportedAppVersion)
+                ? doc.minimumSupportedAppVersion
+                : DEFAULT_APP_CONFIG.minimumSupportedAppVersion,
+            latestRecommendedAppVersion: typeof doc.latestRecommendedAppVersion === 'string' && isValidSemver(doc.latestRecommendedAppVersion)
+                ? doc.latestRecommendedAppVersion
+                : DEFAULT_APP_CONFIG.latestRecommendedAppVersion,
+            maintenanceMode: doc.maintenanceMode === true,
+            maintenanceMessage: typeof doc.maintenanceMessage === 'string' ? doc.maintenanceMessage : '',
+            supportEmail: typeof doc.supportEmail === 'string' ? doc.supportEmail : '',
+            supportPhone: typeof doc.supportPhone === 'string' ? doc.supportPhone : '',
+            helpUrl: typeof doc.helpUrl === 'string' ? doc.helpUrl : '',
+            defaultDailyBackupLimit: typeof doc.defaultDailyBackupLimit === 'number' &&
+                doc.defaultDailyBackupLimit >= 0 &&
+                doc.defaultDailyBackupLimit <= 100
+                ? Math.floor(doc.defaultDailyBackupLimit)
+                : DEFAULT_APP_CONFIG.defaultDailyBackupLimit,
+            essentialMaintenanceRoutes: ESSENTIAL_MAINTENANCE_ROUTES,
+            updatedAt: doc.updatedAt,
+            updatedBy: doc.updatedBy,
+        };
+    }
+    catch {
+        return { ...DEFAULT_APP_CONFIG };
+    }
+}
+async function updateAppConfig(firestore, patch, adminUid) {
+    for (const key of Object.keys(patch)) {
+        if (!REGISTERED_APP_CONFIG_KEYS.has(key)) {
+            throw new AppError(`Unknown or disallowed app configuration key: ${key}`, 400, 'INVALID_CONFIG_KEY');
+        }
+    }
+    const current = await resolveAppConfig(firestore);
+    const next = { ...current };
+    if (patch.minimumSupportedAppVersion !== undefined) {
+        if (typeof patch.minimumSupportedAppVersion !== 'string' || !isValidSemver(patch.minimumSupportedAppVersion)) {
+            throw new AppError('minimumSupportedAppVersion must be semantic version X.Y.Z', 400, 'INVALID_VERSION');
+        }
+        next.minimumSupportedAppVersion = patch.minimumSupportedAppVersion.trim();
+    }
+    if (patch.latestRecommendedAppVersion !== undefined) {
+        if (typeof patch.latestRecommendedAppVersion !== 'string' || !isValidSemver(patch.latestRecommendedAppVersion)) {
+            throw new AppError('latestRecommendedAppVersion must be semantic version X.Y.Z', 400, 'INVALID_VERSION');
+        }
+        next.latestRecommendedAppVersion = patch.latestRecommendedAppVersion.trim();
+    }
+    if (patch.maintenanceMode !== undefined) {
+        if (typeof patch.maintenanceMode !== 'boolean') {
+            throw new AppError('maintenanceMode must be a boolean', 400, 'INVALID_INPUT');
+        }
+        next.maintenanceMode = patch.maintenanceMode;
+    }
+    if (patch.maintenanceMessage !== undefined) {
+        if (typeof patch.maintenanceMessage !== 'string' || patch.maintenanceMessage.length > 500) {
+            throw new AppError('maintenanceMessage must be a string up to 500 characters', 400, 'INVALID_INPUT');
+        }
+        next.maintenanceMessage = patch.maintenanceMessage.trim();
+    }
+    if (patch.supportEmail !== undefined) {
+        if (typeof patch.supportEmail !== 'string') {
+            throw new AppError('supportEmail must be a string', 400, 'INVALID_INPUT');
+        }
+        const em = patch.supportEmail.trim();
+        if (em && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) {
+            throw new AppError('supportEmail must be a valid email address', 400, 'INVALID_EMAIL');
+        }
+        next.supportEmail = em;
+    }
+    if (patch.supportPhone !== undefined) {
+        if (typeof patch.supportPhone !== 'string' || patch.supportPhone.length > 30) {
+            throw new AppError('supportPhone must be a string up to 30 characters', 400, 'INVALID_INPUT');
+        }
+        next.supportPhone = patch.supportPhone.trim();
+    }
+    if (patch.helpUrl !== undefined) {
+        if (typeof patch.helpUrl !== 'string') {
+            throw new AppError('helpUrl must be a string', 400, 'INVALID_INPUT');
+        }
+        const url = patch.helpUrl.trim();
+        if (url && !isValidHttpUrl(url)) {
+            throw new AppError('helpUrl must be a valid http:// or https:// URL', 400, 'INVALID_URL');
+        }
+        next.helpUrl = url;
+    }
+    if (patch.defaultDailyBackupLimit !== undefined) {
+        const num = Number(patch.defaultDailyBackupLimit);
+        if (!Number.isInteger(num) || num < 0 || num > 100) {
+            throw new AppError('defaultDailyBackupLimit must be an integer between 0 and 100', 400, 'INVALID_QUOTA');
+        }
+        next.defaultDailyBackupLimit = num;
+    }
+    const now = nowIso();
+    next.updatedAt = now;
+    next.updatedBy = adminUid;
+    next.essentialMaintenanceRoutes = ESSENTIAL_MAINTENANCE_ROUTES;
+    await firestore.setDocument('system_config/app_config', next);
+    await firestore.setDocument(`subscription_audit_logs/log_${Date.now()}_cfg`, {
+        action: 'APP_CONFIG_UPDATED',
+        performedBy: adminUid,
+        oldValue: JSON.stringify(current),
+        newValue: JSON.stringify(next),
+        reason: 'Admin updated application configuration',
+        timestamp: now,
+    });
+    return next;
+}
+
+// === src/subscription/announcements.ts ===
+const VALID_TYPES = new Set(['announcement', 'maintenance', 'subscription_reminder']);
+const VALID_PRIORITIES = new Set(['low', 'normal', 'high']);
+const VALID_STATUSES = new Set(['draft', 'scheduled', 'published', 'expired', 'cancelled']);
+const VALID_TARGET_TYPES = new Set([
+    'all',
+    'selected',
+    'plan',
+    'trial',
+    'active',
+    'expired_or_revoked',
+]);
+function sanitizeText(raw) {
+    return raw.replace(/[<>]/g, '').trim();
+}
+function normalizeTargetType(raw) {
+    const str = typeof raw === 'string' ? raw.trim() : 'all';
+    return VALID_TARGET_TYPES.has(str) ? str : 'all';
+}
+function resolveInstituteTargetContext(inst, sub) {
+    const instituteId = String(inst.instituteId || inst._id || inst.id || '').trim();
+    const planId = String(sub?.planId || sub?.planTier || inst.planTier || inst.planId || 'free')
+        .trim()
+        .toLowerCase();
+    const subscriptionStatus = String(sub?.status || inst.licenseStatus || inst.subscriptionStatus || 'unsubscribed')
+        .trim()
+        .toLowerCase();
+    return { instituteId, planId, subscriptionStatus };
+}
+function matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx) {
+    switch (targetType) {
+        case 'all':
+            return true;
+        case 'selected':
+            return Boolean(ctx.instituteId) && targetInstituteIds.includes(ctx.instituteId);
+        case 'plan': {
+            const normalizedPlans = targetPlanIds.map((p) => p.trim().toLowerCase()).filter(Boolean);
+            return normalizedPlans.length > 0 && normalizedPlans.includes(ctx.planId);
+        }
+        case 'trial':
+            return ctx.subscriptionStatus === 'trial';
+        case 'active':
+            return ctx.subscriptionStatus === 'active';
+        case 'expired_or_revoked':
+            return (ctx.subscriptionStatus === 'expired' ||
+                ctx.subscriptionStatus === 'cancelled' ||
+                ctx.subscriptionStatus === 'revoked');
+        default:
+            return false;
+    }
+}
+async function listAnnouncements(firestore, limit = 100) {
+    const rows = await firestore.runQuery('system_announcements', [], limit).catch(() => []);
+    const nowMs = Date.now();
+    return rows.map((r) => {
+        const endsAt = typeof r.endsAt === 'string' ? r.endsAt : null;
+        const rawStatus = (typeof r.status === 'string' ? r.status : 'draft');
+        const isExpired = endsAt &&
+            Number.isFinite(Date.parse(endsAt)) &&
+            Date.parse(endsAt) <= nowMs &&
+            (rawStatus === 'published' || rawStatus === 'scheduled');
+        return {
+            id: String(r.id || r._id || ''),
+            title: String(r.title || ''),
+            message: String(r.message || ''),
+            type: (VALID_TYPES.has(String(r.type)) ? r.type : 'announcement'),
+            priority: (VALID_PRIORITIES.has(String(r.priority)) ? r.priority : 'normal'),
+            targetType: normalizeTargetType(r.targetType),
+            targetInstituteIds: Array.isArray(r.targetInstituteIds)
+                ? r.targetInstituteIds.map(String)
+                : [],
+            targetPlanIds: Array.isArray(r.targetPlanIds) ? r.targetPlanIds.map(String) : [],
+            status: isExpired ? 'expired' : rawStatus,
+            isActive: r.isActive !== false,
+            dismissible: r.dismissible !== false,
+            startsAt: typeof r.startsAt === 'string' ? r.startsAt : null,
+            endsAt,
+            deliveryChannel: 'in_app',
+            createdBy: String(r.createdBy || ''),
+            createdAt: String(r.createdAt || ''),
+            updatedAt: String(r.updatedAt || ''),
+            publishedAt: typeof r.publishedAt === 'string' ? r.publishedAt : null,
+        };
+    });
+}
+async function listActiveAnnouncementsForInstitute(firestore, instituteId) {
+    const all = await listAnnouncements(firestore, 100);
+    const nowMs = Date.now();
+    let targetCtx = {
+        instituteId: instituteId || '',
+        planId: 'free',
+        subscriptionStatus: 'unsubscribed',
+    };
+    const needsSubscriptionContext = all.some((a) => a.targetType === 'plan' ||
+        a.targetType === 'trial' ||
+        a.targetType === 'active' ||
+        a.targetType === 'expired_or_revoked');
+    if (instituteId && needsSubscriptionContext) {
+        const inst = await firestore
+            .getDocument(`institutes/${instituteId}`)
+            .catch(() => null);
+        let sub = null;
+        const activeSubId = inst?.activeSubscriptionId ? String(inst.activeSubscriptionId) : '';
+        if (activeSubId) {
+            sub = await firestore
+                .getDocument(`subscriptions/${activeSubId}`)
+                .catch(() => null);
+        }
+        if (!sub) {
+            const subs = await firestore
+                .runQuery('subscriptions', [{ field: 'instituteId', op: 'EQUAL', value: instituteId }], 5)
+                .catch(() => []);
+            if (subs.length > 0)
+                sub = subs[0];
+        }
+        targetCtx = resolveInstituteTargetContext(inst || { instituteId }, sub);
+    }
+    return all.filter((a) => {
+        if (!a.isActive)
+            return false;
+        if (a.status === 'cancelled' || a.status === 'expired' || a.status === 'draft') {
+            return false;
+        }
+        if (a.startsAt && Number.isFinite(Date.parse(a.startsAt)) && Date.parse(a.startsAt) > nowMs) {
+            return false;
+        }
+        if (a.endsAt && Number.isFinite(Date.parse(a.endsAt)) && Date.parse(a.endsAt) <= nowMs) {
+            return false;
+        }
+        if (a.targetType === 'all')
+            return true;
+        if (!instituteId)
+            return false;
+        return matchesTargetContext(a.targetType, a.targetInstituteIds, a.targetPlanIds, targetCtx);
+    });
+}
+async function previewAnnouncementAudience(firestore, input) {
+    const targetType = normalizeTargetType(input.targetType);
+    const targetInstituteIds = Array.isArray(input.targetInstituteIds)
+        ? Array.from(new Set(input.targetInstituteIds.map((x) => String(x).trim()).filter(Boolean)))
+        : [];
+    const targetPlanIds = Array.isArray(input.targetPlanIds)
+        ? Array.from(new Set(input.targetPlanIds.map((x) => String(x).trim()).filter(Boolean)))
+        : [];
+    const [institutes, subscriptions] = await Promise.all([
+        firestore.runQuery('institutes', [], 1000).catch(() => []),
+        firestore.runQuery('subscriptions', [], 1000).catch(() => []),
+    ]);
+    const subById = new Map();
+    const subByInst = new Map();
+    for (const s of subscriptions) {
+        const sid = String(s.id || s._id || '');
+        if (sid)
+            subById.set(sid, s);
+        const iid = String(s.instituteId || '');
+        if (iid && !subByInst.has(iid))
+            subByInst.set(iid, s);
+    }
+    const matchedInstituteIds = [];
+    for (const inst of institutes) {
+        const iid = String(inst.instituteId || inst._id || inst.id || '').trim();
+        if (!iid)
+            continue;
+        const activeSubId = inst.activeSubscriptionId ? String(inst.activeSubscriptionId) : '';
+        const sub = (activeSubId ? subById.get(activeSubId) : null) || subByInst.get(iid) || null;
+        const ctx = resolveInstituteTargetContext(inst, sub);
+        if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx)) {
+            matchedInstituteIds.push(iid);
+        }
+    }
+    return {
+        targetType,
+        estimatedCount: matchedInstituteIds.length,
+        matchedInstituteIds: matchedInstituteIds.slice(0, 50),
+        totalEvaluated: institutes.length,
+    };
+}
+async function saveAnnouncement(firestore, input, adminUid) {
+    const rawTitle = typeof input.title === 'string' ? sanitizeText(input.title) : '';
+    const rawMessage = typeof input.message === 'string' ? sanitizeText(input.message) : '';
+    if (!rawTitle || rawTitle.length > 140) {
+        throw new AppError('Announcement title is required (1–140 chars)', 400, 'INVALID_INPUT');
+    }
+    if (!rawMessage || rawMessage.length > 1000) {
+        throw new AppError('Announcement message is required (1–1000 chars)', 400, 'INVALID_INPUT');
+    }
+    const type = (typeof input.type === 'string' ? input.type.trim() : 'announcement');
+    if (!VALID_TYPES.has(type)) {
+        throw new AppError('Invalid announcement type', 400, 'INVALID_INPUT');
+    }
+    const priority = (typeof input.priority === 'string' ? input.priority.trim() : 'normal');
+    if (!VALID_PRIORITIES.has(priority)) {
+        throw new AppError('Invalid announcement priority', 400, 'INVALID_INPUT');
+    }
+    const status = (typeof input.status === 'string' ? input.status.trim() : 'draft');
+    if (!VALID_STATUSES.has(status)) {
+        throw new AppError('Invalid announcement status', 400, 'INVALID_INPUT');
+    }
+    const rawTargetType = typeof input.targetType === 'string' ? input.targetType.trim() : 'all';
+    if (!VALID_TARGET_TYPES.has(rawTargetType)) {
+        throw new AppError('Invalid targetType', 400, 'INVALID_TARGET');
+    }
+    const targetType = rawTargetType;
+    const targetInstituteIds = Array.isArray(input.targetInstituteIds)
+        ? Array.from(new Set(input.targetInstituteIds.map((x) => String(x).trim()).filter(Boolean)))
+        : [];
+    const targetPlanIds = Array.isArray(input.targetPlanIds)
+        ? Array.from(new Set(input.targetPlanIds.map((x) => String(x).trim()).filter(Boolean)))
+        : [];
+    if (targetType === 'selected' && targetInstituteIds.length === 0) {
+        throw new AppError('Select at least one target institute when targetType is selected', 400, 'INVALID_TARGET');
+    }
+    if (targetType === 'plan' && targetPlanIds.length === 0) {
+        throw new AppError('Select at least one plan ID when targetType is plan', 400, 'INVALID_TARGET');
+    }
+    const startsAt = typeof input.startsAt === 'string' && input.startsAt.trim()
+        ? new Date(input.startsAt.trim()).toISOString()
+        : null;
+    const endsAt = typeof input.endsAt === 'string' && input.endsAt.trim()
+        ? new Date(input.endsAt.trim()).toISOString()
+        : null;
+    if (startsAt && endsAt && Date.parse(endsAt) <= Date.parse(startsAt)) {
+        throw new AppError('endsAt must be after startsAt', 400, 'INVALID_DATE_RANGE');
+    }
+    const id = typeof input.id === 'string' && input.id.trim().length > 0
+        ? input.id.trim()
+        : `ann_${Date.now()}`;
+    const existing = await firestore.getDocument(`system_announcements/${id}`).catch(() => null);
+    if (typeof input.id === 'string' && input.id.trim().length > 0 && !existing) {
+        throw new NotFoundError(`Announcement ${id} not found`);
+    }
+    const isActive = input.isActive !== false;
+    const dismissible = input.dismissible !== false;
+    const now = nowIso();
+    const record = {
+        id,
+        title: rawTitle,
+        message: rawMessage,
+        type,
+        priority,
+        targetType,
+        targetInstituteIds,
+        targetPlanIds,
+        status,
+        isActive,
+        dismissible,
+        startsAt,
+        endsAt,
+        deliveryChannel: 'in_app',
+        createdBy: existing?.createdBy || adminUid,
+        createdAt: existing?.createdAt || now,
+        updatedAt: now,
+        publishedAt: status === 'published'
+            ? existing?.publishedAt || now
+            : existing?.publishedAt || null,
+    };
+    await firestore.setDocument(`system_announcements/${id}`, record);
+    await firestore.setDocument(`subscription_audit_logs/log_${Date.now()}_ann`, {
+        action: status === 'published'
+            ? 'ANNOUNCEMENT_PUBLISHED'
+            : status === 'cancelled'
+                ? 'ANNOUNCEMENT_CANCELLED'
+                : existing
+                    ? 'ANNOUNCEMENT_UPDATED'
+                    : 'ANNOUNCEMENT_SAVED',
+        targetId: id,
+        performedBy: adminUid,
+        oldValue: existing?.status || 'none',
+        newValue: status,
+        reason: rawTitle,
+        timestamp: now,
+    });
+    return record;
+}
+async function deleteAnnouncement(firestore, id, adminUid) {
+    const existing = await firestore
+        .getDocument(`system_announcements/${id}`)
+        .catch(() => null);
+    if (!existing) {
+        throw new NotFoundError(`Announcement ${id} not found`);
+    }
+    const now = nowIso();
+    if (typeof firestore.commitBatchWrites === 'function') {
+        await firestore.commitBatchWrites([
+            { delete: `system_announcements/${id}` },
+            {
+                update: {
+                    name: `subscription_audit_logs/log_${Date.now()}_anndel`,
+                    fields: {
+                        action: 'ANNOUNCEMENT_DELETED',
+                        targetId: id,
+                        performedBy: adminUid,
+                        oldValue: existing.status,
+                        newValue: 'deleted',
+                        reason: existing.title,
+                        timestamp: now,
+                    },
+                },
+            },
+        ]);
+    }
+    else {
+        await firestore.setDocument(`system_announcements/${id}`, {
+            ...existing,
+            status: 'cancelled',
+            isActive: false,
+            updatedAt: now,
+        });
+        await firestore.setDocument(`subscription_audit_logs/log_${Date.now()}_anndel`, {
+            action: 'ANNOUNCEMENT_DELETED',
+            targetId: id,
+            performedBy: adminUid,
+            oldValue: existing.status,
+            newValue: 'deleted',
+            reason: existing.title,
+            timestamp: now,
+        });
+    }
+    return { deleted: true, id };
+}
+
 // === src/subscription/license-signer.ts ===
 const ED25519_PKCS8_PREFIX = new Uint8Array([
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
@@ -1788,7 +2789,7 @@ class SubscriptionService {
         this.firestore = firestore;
         this.env = env;
     }
-    async getSubscriptionStatus(instituteId) {
+    async getSubscriptionStatus(instituteId, appVersion) {
         const institute = await this.firestore.getDocument(`institutes/${instituteId}`);
         if (!institute) {
             throw new NotFoundError(`Institute with ID ${instituteId} not found`);
@@ -1800,6 +2801,10 @@ class SubscriptionService {
         let endAt = null;
         let licenseKey = institute.licenseKey || null;
         let storedPlanSnapshot = null;
+        let revokedReason = null;
+        let cancellationReason = null;
+        let revokedAt = null;
+        let cancelledAt = null;
         // Also inspect trial ledger / email claim if available to prevent repeat trial bypass
         if (!trialUsed) {
             const trialDoc = await this.firestore
@@ -1818,6 +2823,10 @@ class SubscriptionService {
                 startAt = sub.startAt || null;
                 endAt = sub.endAt || null;
                 licenseKey = sub.licenseKey || licenseKey;
+                revokedReason = typeof sub.revokedReason === 'string' ? sub.revokedReason : null;
+                cancellationReason = typeof sub.cancellationReason === 'string' ? sub.cancellationReason : null;
+                revokedAt = typeof sub.revokedAt === 'string' ? sub.revokedAt : null;
+                cancelledAt = typeof sub.cancelledAt === 'string' ? sub.cancelledAt : null;
                 if (sub.planSnapshot && typeof sub.planSnapshot === 'object') {
                     storedPlanSnapshot = normalizePlanDef(sub.planSnapshot);
                 }
@@ -1894,11 +2903,23 @@ class SubscriptionService {
             isValid = false;
             remaining = 0;
         }
+        const accountStatus = (institute.accountStatus || 'active').toLowerCase();
+        if (accountStatus === 'suspended' || accountStatus === 'archived') {
+            status = 'revoked';
+            isValid = false;
+            remaining = 0;
+        }
         const catalog = await resolvePlanCatalogDoc(this.firestore);
-        const livePlan = findPlanById(catalog.plans, planId, {
-            allowInactiveOrArchived: true,
-            fallbackFirst: false,
-        }) || storedPlanSnapshot;
+        // Preserve purchased plan terms/entitlements when an active subscription has a stored snapshot;
+        // otherwise resolve dynamically from the current plan catalog (supporting legacy docs).
+        const livePlan = (storedPlanSnapshot && storedPlanSnapshot.id.toLowerCase() === planId.toLowerCase()
+            ? storedPlanSnapshot
+            : null) ||
+            findPlanById(catalog.plans, planId, {
+                allowInactiveOrArchived: true,
+                fallbackFirst: false,
+            }) ||
+            storedPlanSnapshot;
         const nowDate = new Date();
         const y = nowDate.getUTCFullYear();
         const m = String(nowDate.getUTCMonth() + 1).padStart(2, '0');
@@ -1912,12 +2933,22 @@ class SubscriptionService {
                 dailyBackupRestoreLimit: Math.min(livePlan.quotas.dailyBackupRestoreLimit, DEFAULT_DAILY_BACKUP_RESTORE_LIMIT),
             }
             : { ...RESTRICTED_ENTITLEMENTS.quotas };
-        const resolvedScreens = isValid && livePlan
+        const baseScreens = isValid && livePlan
             ? { ...livePlan.screenPermissions }
             : { ...RESTRICTED_ENTITLEMENTS.screenPermissions };
-        const resolvedFeatures = isValid && livePlan
+        const baseFeatures = isValid && livePlan
             ? { ...livePlan.featurePermissions }
             : { ...RESTRICTED_ENTITLEMENTS.featurePermissions };
+        const featureRegistry = await resolveFeatureRegistry(this.firestore);
+        const { effectiveEntitlements, effectiveScreens: resolvedScreens, effectiveFeatures: resolvedFeatures, } = resolveEffectiveEntitlements({
+            registry: featureRegistry,
+            screenPermissions: baseScreens,
+            featurePermissions: baseFeatures,
+            quotas: resolvedQuotas,
+            instituteRestrictions: institute.restrictedFeatures || null,
+            appVersion: appVersion || null,
+            isSubscriptionValid: isValid,
+        });
         // Read-only daily backup/restore quota summary (NEVER increments or consumes a slot!)
         const backupLimit = isValid && resolvedFeatures.cloudSync === 'full' ? resolvedQuotas.dailyBackupRestoreLimit : 0;
         const backupUsed = institute.backupOpsDate === verifiedCalendarDay
@@ -1953,6 +2984,11 @@ class SubscriptionService {
             entitlementVersion,
             planName,
             status,
+            accountStatus,
+            revokedReason,
+            cancellationReason,
+            revokedAt,
+            cancelledAt,
             isTrial: status === 'trial',
             isValid,
             startAt,
@@ -1962,6 +2998,7 @@ class SubscriptionService {
             quotas: resolvedQuotas,
             screenPermissions: resolvedScreens,
             featurePermissions: resolvedFeatures,
+            effectiveEntitlements,
             serverTimestamp,
             verifiedAt,
             verifiedCalendarDay,
@@ -1983,6 +3020,11 @@ class SubscriptionService {
             currencySymbol,
             durationDays,
             status,
+            accountStatus,
+            revokedReason,
+            cancellationReason,
+            revokedAt,
+            cancelledAt,
             isTrial: status === 'trial',
             isValid,
             startAt,
@@ -1995,6 +3037,7 @@ class SubscriptionService {
             quotas: resolvedQuotas,
             screenPermissions: resolvedScreens,
             featurePermissions: resolvedFeatures,
+            effectiveEntitlements,
             features,
             serverTimestamp,
             verifiedAt,
@@ -2423,8 +3466,9 @@ class BackupQuotaService {
         const status = await subService.getSubscriptionStatus(instituteId);
         const { dateKey, resetAt } = getUtcDateKeyAndReset();
         const planLimit = status.quotas?.dailyBackupRestoreLimit ?? this.resolveConfiguredDefaultLimit();
+        const isUnlimited = planLimit < 0 || planLimit >= 999999;
         const limit = status.isValid && status.featurePermissions.cloudSync === 'full'
-            ? Math.max(0, Math.min(planLimit, DEFAULT_DAILY_BACKUP_RESTORE_LIMIT))
+            ? (isUnlimited ? 999999 : Math.max(0, planLimit))
             : 0;
         const instDoc = await this.firestore.getDocument(`institutes/${instituteId}`);
         const rawUsed = instDoc && instDoc.backupOpsDate === dateKey
@@ -2459,7 +3503,8 @@ class BackupQuotaService {
             throw new ForbiddenError('Cloud backup and restore require an active subscription or trial with Cloud Sync enabled.');
         }
         const planLimit = status.quotas?.dailyBackupRestoreLimit ?? this.resolveConfiguredDefaultLimit();
-        const limit = Math.max(0, Math.min(planLimit, DEFAULT_DAILY_BACKUP_RESTORE_LIMIT));
+        const isUnlimited = planLimit < 0 || planLimit >= 999999;
+        const limit = isUnlimited ? 999999 : Math.max(0, planLimit);
         if (limit <= 0) {
             throw new ForbiddenError('Cloud backup/restore is not included in your current plan.');
         }
@@ -3580,6 +4625,437 @@ class AdminService {
     async listAuditLogs(limit = 100) {
         return this.firestore.runQuery('subscription_audit_logs', [], limit);
     }
+    async createInstitute(input, adminUid) {
+        const id = input.id.trim();
+        const name = input.name.trim();
+        const email = input.email.trim().toLowerCase();
+        const phone = (input.phone || '').trim();
+        if (!/^[a-zA-Z0-9_-]{3,128}$/.test(id)) {
+            throw new AppError('Institute ID must be 3-128 characters (letters, numbers, hyphens, or underscores)', 400, 'INVALID_INSTITUTE_ID');
+        }
+        if (!name) {
+            throw new AppError('Institute name is required', 400, 'INVALID_INPUT');
+        }
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            throw new AppError('Valid institute email is required', 400, 'INVALID_EMAIL');
+        }
+        const existing = await this.firestore.getDocument(`institutes/${id}`);
+        if (existing) {
+            throw new ConflictError(`Institute with ID '${id}' already exists`);
+        }
+        const now = nowIso();
+        const docData = {
+            id,
+            name,
+            email,
+            phone,
+            accountStatus: 'active',
+            subscriptionStatus: 'unsubscribed',
+            restrictedFeatures: {},
+            createdAt: now,
+            updatedAt: now,
+            createdBy: adminUid,
+        };
+        await this.firestore.commitBatchWrites([
+            {
+                update: {
+                    name: `institutes/${id}`,
+                    fields: docData,
+                },
+                currentDocument: { exists: false },
+            },
+            {
+                update: {
+                    name: `subscription_audit_logs/log_${Date.now()}_${id.slice(0, 8)}`,
+                    fields: {
+                        action: 'INSTITUTE_CREATED',
+                        instituteId: id,
+                        performedBy: adminUid,
+                        oldValue: 'none',
+                        newValue: 'active',
+                        reason: 'Admin institute creation',
+                        timestamp: now,
+                    },
+                },
+            },
+        ]);
+        return docData;
+    }
+    async updateInstituteProfile(instituteId, patch, adminUid) {
+        const inst = await this.firestore.getDocument(`institutes/${instituteId}`);
+        if (!inst) {
+            throw new NotFoundError(`Institute ${instituteId} not found`);
+        }
+        const nextName = patch.name !== undefined ? patch.name.trim() : (inst.name || '');
+        const nextEmail = patch.email !== undefined ? patch.email.trim().toLowerCase() : (inst.email || '');
+        const nextPhone = patch.phone !== undefined ? patch.phone.trim() : (inst.phone || '');
+        if (!nextName) {
+            throw new AppError('Institute name cannot be empty', 400, 'INVALID_INPUT');
+        }
+        if (nextEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextEmail)) {
+            throw new AppError('Valid institute email is required', 400, 'INVALID_EMAIL');
+        }
+        const now = nowIso();
+        await this.firestore.commitBatchWrites([
+            {
+                update: {
+                    name: `institutes/${instituteId}`,
+                    fields: {
+                        name: nextName,
+                        email: nextEmail,
+                        phone: nextPhone,
+                        updatedAt: now,
+                        updatedBy: adminUid,
+                    },
+                    updateMask: ['name', 'email', 'phone', 'updatedAt', 'updatedBy'],
+                },
+            },
+            {
+                update: {
+                    name: `subscription_audit_logs/log_${Date.now()}_${instituteId.slice(0, 8)}`,
+                    fields: {
+                        action: 'INSTITUTE_UPDATED',
+                        instituteId,
+                        performedBy: adminUid,
+                        oldValue: JSON.stringify({ name: inst.name || '', email: inst.email || '', phone: inst.phone || '' }),
+                        newValue: JSON.stringify({ name: nextName, email: nextEmail, phone: nextPhone }),
+                        reason: 'Admin profile update',
+                        timestamp: now,
+                    },
+                },
+            },
+        ]);
+        return {
+            instituteId,
+            name: nextName,
+            email: nextEmail,
+            phone: nextPhone,
+            updatedAt: now,
+        };
+    }
+    async setInstituteLifecycleStatus(instituteId, targetStatus, reason, adminUid) {
+        const inst = await this.firestore.getDocument(`institutes/${instituteId}`);
+        if (!inst) {
+            throw new NotFoundError(`Institute ${instituteId} not found`);
+        }
+        const prevStatus = (inst.accountStatus || 'active').toLowerCase();
+        const trimmedReason = (reason || '').trim();
+        if ((targetStatus === 'suspended' || targetStatus === 'archived') && !trimmedReason) {
+            throw new AppError(`Reason is required when setting institute to ${targetStatus}`, 400, 'REASON_REQUIRED');
+        }
+        const action = targetStatus === 'suspended'
+            ? 'INSTITUTE_SUSPENDED'
+            : targetStatus === 'archived'
+                ? 'INSTITUTE_ARCHIVED'
+                : prevStatus === 'archived'
+                    ? 'INSTITUTE_RESTORED'
+                    : 'INSTITUTE_REACTIVATED';
+        const now = nowIso();
+        await this.firestore.commitBatchWrites([
+            {
+                update: {
+                    name: `institutes/${instituteId}`,
+                    fields: {
+                        accountStatus: targetStatus,
+                        statusReason: trimmedReason || 'Lifecycle status updated',
+                        updatedAt: now,
+                        updatedBy: adminUid,
+                    },
+                    updateMask: ['accountStatus', 'statusReason', 'updatedAt', 'updatedBy'],
+                },
+            },
+            {
+                update: {
+                    name: `subscription_audit_logs/log_${Date.now()}_${instituteId.slice(0, 8)}`,
+                    fields: {
+                        action,
+                        instituteId,
+                        performedBy: adminUid,
+                        oldValue: prevStatus,
+                        newValue: targetStatus,
+                        reason: trimmedReason || action,
+                        timestamp: now,
+                    },
+                },
+            },
+        ]);
+        return {
+            instituteId,
+            previousStatus: prevStatus,
+            accountStatus: targetStatus,
+            updatedAt: now,
+        };
+    }
+    async deleteInstitutePermanently(instituteId, confirmInstituteId, reason, adminUid) {
+        const inst = await this.firestore.getDocument(`institutes/${instituteId}`);
+        if (!inst) {
+            throw new NotFoundError(`Institute ${instituteId} not found`);
+        }
+        if ((confirmInstituteId || '').trim() !== instituteId) {
+            throw new AppError('Confirmation failed: confirmInstituteId must exactly match target instituteId', 400, 'CONFIRMATION_MISMATCH');
+        }
+        const trimmedReason = (reason || '').trim();
+        if (!trimmedReason) {
+            throw new AppError('Deletion reason is required', 400, 'REASON_REQUIRED');
+        }
+        const [subs, payments, trials, audits] = await Promise.all([
+            this.firestore.runQuery('subscriptions', [{ field: 'instituteId', op: 'EQUAL', value: instituteId }], 5),
+            this.firestore.runQuery('subscription_payments', [{ field: 'instituteId', op: 'EQUAL', value: instituteId }], 5),
+            this.firestore.runQuery('subscription_trials', [{ field: 'instituteId', op: 'EQUAL', value: instituteId }], 5),
+            this.firestore.runQuery('subscription_audit_logs', [{ field: 'instituteId', op: 'EQUAL', value: instituteId }], 5),
+        ]);
+        const blockers = [];
+        if (subs.length > 0 || inst.activeSubscriptionId)
+            blockers.push(`${subs.length || 1} subscription(s)`);
+        if (payments.length > 0)
+            blockers.push(`${payments.length} payment record(s)`);
+        if (trials.length > 0 || inst.trialUsed)
+            blockers.push(`${trials.length || 1} trial record(s)`);
+        if (audits.length > 0)
+            blockers.push(`${audits.length} audit log(s)`);
+        const now = nowIso();
+        if (blockers.length > 0) {
+            await this.firestore.setDocument(`subscription_audit_logs/log_${Date.now()}_blk`, {
+                action: 'INSTITUTE_DELETE_BLOCKED',
+                instituteId,
+                performedBy: adminUid,
+                oldValue: inst.accountStatus || 'active',
+                newValue: 'blocked',
+                reason: `${trimmedReason} | Blocked by: ${blockers.join(', ')}`,
+                timestamp: now,
+            }).catch(() => { });
+            throw new ConflictError(`Cannot permanently delete institute '${instituteId}': ${blockers.join(', ')} exist for financial/audit retention. Archive the institute instead.`);
+        }
+        await this.firestore.commitBatchWrites([
+            {
+                delete: `institutes/${instituteId}`,
+            },
+            {
+                update: {
+                    name: `subscription_audit_logs/log_${Date.now()}_del`,
+                    fields: {
+                        action: 'INSTITUTE_DELETED',
+                        instituteId,
+                        performedBy: adminUid,
+                        oldValue: inst.accountStatus || 'active',
+                        newValue: 'deleted',
+                        reason: trimmedReason,
+                        timestamp: now,
+                    },
+                },
+            },
+        ]);
+        return { deleted: true, instituteId };
+    }
+    async listPayments(instituteId, limit = 200) {
+        const filters = instituteId
+            ? [{ field: 'instituteId', op: 'EQUAL', value: instituteId }]
+            : [];
+        const [payments, orders] = await Promise.all([
+            this.firestore.runQuery('subscription_payments', filters, limit).catch(() => []),
+            this.firestore.runQuery('subscription_orders', filters, limit).catch(() => []),
+        ]);
+        const seenOrders = new Set();
+        const combined = [];
+        for (const p of payments) {
+            if (typeof p.orderId === 'string')
+                seenOrders.add(p.orderId);
+            combined.push({
+                id: p._id || p.paymentId || '',
+                paymentId: p.paymentId || p._id || '',
+                orderId: p.orderId || '',
+                instituteId: p.instituteId || '',
+                subscriptionId: p.subscriptionId || null,
+                planId: p.planId || '',
+                amount: p.amount ?? p.amountINR ?? 0,
+                currency: p.currency || 'INR',
+                status: p.status || 'verified',
+                verified: true,
+                webhookProcessed: Boolean(p.webhookProcessed || p.source === 'webhook'),
+                failureReason: p.failureReason || null,
+                refundStatus: p.refundStatus || 'none',
+                refundId: p.refundId || null,
+                createdAt: p.createdAt || p.verifiedAt || null,
+            });
+        }
+        for (const o of orders) {
+            const oid = String(o.orderId || o._id || '');
+            if (oid && seenOrders.has(oid))
+                continue;
+            combined.push({
+                id: oid,
+                paymentId: o.paymentId || null,
+                orderId: oid,
+                instituteId: o.instituteId || '',
+                subscriptionId: o.subscriptionId || null,
+                planId: o.planId || '',
+                amount: o.amount ?? o.expectedAmount ?? 0,
+                currency: o.currency || 'INR',
+                status: o.status || 'pending',
+                verified: o.status === 'paid' || o.status === 'verified',
+                webhookProcessed: Boolean(o.webhookProcessed),
+                failureReason: o.failureReason || null,
+                refundStatus: o.refundStatus || 'none',
+                refundId: o.refundId || null,
+                createdAt: o.createdAt || null,
+            });
+        }
+        return combined;
+    }
+    async listTrials(instituteId, limit = 200) {
+        const filters = instituteId
+            ? [{ field: 'instituteId', op: 'EQUAL', value: instituteId }]
+            : [];
+        return this.firestore.runQuery('subscription_trials', filters, limit);
+    }
+    async cancelSubscription(subscriptionId, reason, adminUid) {
+        const trimmedReason = (reason || '').trim();
+        if (!trimmedReason) {
+            throw new AppError('Cancellation reason is required', 400, 'REASON_REQUIRED');
+        }
+        const sub = await this.firestore.getDocument(`subscriptions/${subscriptionId}`);
+        if (!sub || !sub.instituteId) {
+            throw new NotFoundError(`Subscription ${subscriptionId} not found`);
+        }
+        const now = nowIso();
+        await this.firestore.commitBatchWrites([
+            {
+                update: {
+                    name: `subscriptions/${subscriptionId}`,
+                    fields: {
+                        status: 'cancelled',
+                        cancelledAt: now,
+                        cancelReason: trimmedReason,
+                        updatedAt: now,
+                    },
+                    updateMask: ['status', 'cancelledAt', 'cancelReason', 'updatedAt'],
+                },
+            },
+            {
+                update: {
+                    name: `institutes/${sub.instituteId}`,
+                    fields: { subscriptionStatus: 'cancelled', updatedAt: now },
+                    updateMask: ['subscriptionStatus', 'updatedAt'],
+                },
+            },
+            {
+                update: {
+                    name: `institutes/${sub.instituteId}/license/current`,
+                    fields: { status: 'cancelled', updatedAt: now },
+                    updateMask: ['status', 'updatedAt'],
+                },
+            },
+            {
+                update: {
+                    name: `subscription_audit_logs/log_${Date.now()}_can`,
+                    fields: {
+                        action: 'ADMIN_SUBSCRIPTION_CANCELLED',
+                        instituteId: sub.instituteId,
+                        subscriptionId,
+                        performedBy: adminUid,
+                        oldValue: sub.status || 'unknown',
+                        newValue: 'cancelled',
+                        reason: trimmedReason,
+                        timestamp: now,
+                    },
+                },
+            },
+        ]);
+        return { success: true, subscriptionId, instituteId: sub.instituteId, status: 'cancelled' };
+    }
+    async restoreSubscription(subscriptionId, reason, adminUid) {
+        const trimmedReason = (reason || '').trim();
+        if (!trimmedReason) {
+            throw new AppError('Restoration reason is required', 400, 'REASON_REQUIRED');
+        }
+        const sub = await this.firestore.getDocument(`subscriptions/${subscriptionId}`);
+        if (!sub || !sub.instituteId) {
+            throw new NotFoundError(`Subscription ${subscriptionId} not found`);
+        }
+        if (!sub.endAt || isPast(new Date(sub.endAt))) {
+            throw new ConflictError('Cannot restore an expired subscription. Payment or valid extension is required.');
+        }
+        const nextStatus = sub.isTrial ? 'trial' : 'active';
+        const now = nowIso();
+        await this.firestore.commitBatchWrites([
+            {
+                update: {
+                    name: `subscriptions/${subscriptionId}`,
+                    fields: { status: nextStatus, updatedAt: now },
+                    updateMask: ['status', 'updatedAt'],
+                },
+            },
+            {
+                update: {
+                    name: `institutes/${sub.instituteId}`,
+                    fields: {
+                        subscriptionStatus: nextStatus,
+                        activeSubscriptionId: subscriptionId,
+                        updatedAt: now,
+                    },
+                    updateMask: ['subscriptionStatus', 'activeSubscriptionId', 'updatedAt'],
+                },
+            },
+            {
+                update: {
+                    name: `institutes/${sub.instituteId}/license/current`,
+                    fields: { status: nextStatus, updatedAt: now },
+                    updateMask: ['status', 'updatedAt'],
+                },
+            },
+            {
+                update: {
+                    name: `subscription_audit_logs/log_${Date.now()}_rst`,
+                    fields: {
+                        action: 'ADMIN_SUBSCRIPTION_RESTORED',
+                        instituteId: sub.instituteId,
+                        subscriptionId,
+                        performedBy: adminUid,
+                        oldValue: sub.status || 'unknown',
+                        newValue: nextStatus,
+                        reason: trimmedReason,
+                        timestamp: now,
+                    },
+                },
+            },
+        ]);
+        return { success: true, subscriptionId, instituteId: sub.instituteId, status: nextStatus };
+    }
+    async reconcilePayment(orderOrPaymentId, note, adminUid) {
+        const trimmedNote = (note || '').trim();
+        if (!trimmedNote) {
+            throw new AppError('Reconciliation note is required', 400, 'REASON_REQUIRED');
+        }
+        const orderDoc = await this.firestore
+            .getDocument(`subscription_orders/${orderOrPaymentId}`)
+            .catch(() => null);
+        const payDoc = orderDoc
+            ? null
+            : await this.firestore
+                .getDocument(`subscription_payments/${orderOrPaymentId}`)
+                .catch(() => null);
+        const record = orderDoc || payDoc;
+        if (!record) {
+            throw new NotFoundError(`Payment or order '${orderOrPaymentId}' not found`);
+        }
+        const now = nowIso();
+        await this.firestore.setDocument(`subscription_audit_logs/log_${Date.now()}_pay`, {
+            action: 'ADMIN_PAYMENT_RECONCILED',
+            instituteId: record.instituteId || 'unknown',
+            targetId: orderOrPaymentId,
+            performedBy: adminUid,
+            oldValue: record.status || 'unknown',
+            newValue: record.status || 'unknown',
+            reason: trimmedNote,
+            timestamp: now,
+        });
+        return {
+            success: true,
+            targetId: orderOrPaymentId,
+            status: record.status || 'unknown',
+            note: trimmedNote,
+        };
+    }
 }
 
 // === src/admin/analytics-service.ts ===
@@ -3702,6 +5178,27 @@ async function handlePlans(firestore, origin = null) {
         trialDurationDays: catalog.trialDurationDays,
     }, 200, origin);
 }
+async function handleFeatures(firestore, origin = null) {
+    const features = await resolveFeatureRegistry(firestore);
+    return jsonResponse({
+        success: true,
+        features,
+        alwaysAccessibleRoutes: ALWAYS_ACCESSIBLE_ROUTES,
+    }, 200, origin);
+}
+async function handlePublicAppConfig(request, firestore, origin = null) {
+    const url = new URL(request.url);
+    const instituteId = url.searchParams.get('instituteId') || undefined;
+    const config = await resolveAppConfig(firestore);
+    const announcements = firestore
+        ? await listActiveAnnouncementsForInstitute(firestore, instituteId)
+        : [];
+    return jsonResponse({
+        success: true,
+        config,
+        announcements,
+    }, 200, origin);
+}
 
 // === src/routes/subscription-routes.ts ===
 async function authenticateRequest(request, env, clientSuppliedInstituteId) {
@@ -3719,17 +5216,28 @@ async function authenticateRequest(request, env, clientSuppliedInstituteId) {
     }
     return { user, instituteId };
 }
+async function assertInstituteOperational(firestore, instituteId) {
+    const inst = await firestore
+        .getDocument(`institutes/${instituteId}`)
+        .catch(() => null);
+    const accStatus = (inst?.accountStatus || 'active').toLowerCase();
+    if (accStatus === 'suspended' || accStatus === 'archived') {
+        throw new ForbiddenError(`Institute account is ${accStatus}. Operational actions are blocked.`);
+    }
+}
 async function handleSubscriptionStatus(request, env, firestore, origin = null) {
     const url = new URL(request.url);
     const queryInstId = url.searchParams.get('instituteId') || undefined;
+    const appVersion = url.searchParams.get('appVersion') || request.headers.get('X-App-Version');
     const { instituteId } = await authenticateRequest(request, env, queryInstId);
     const service = new SubscriptionService(firestore, env);
-    const status = await service.getSubscriptionStatus(instituteId);
+    const status = await service.getSubscriptionStatus(instituteId, appVersion);
     return jsonResponse({ success: true, data: status }, 200, origin);
 }
 async function handleStartTrial(request, env, firestore, origin = null) {
     const body = await parseJsonBody(request);
     const { user, instituteId } = await authenticateRequest(request, env, body.instituteId);
+    await assertInstituteOperational(firestore, instituteId);
     const trialService = new TrialService(firestore);
     const result = await trialService.startAutomaticTrial(instituteId, user.uid, typeof user.email === 'string' ? user.email : undefined);
     return jsonResponse({ success: true, data: result }, 200, origin);
@@ -3737,9 +5245,10 @@ async function handleStartTrial(request, env, firestore, origin = null) {
 async function handleRefreshSubscription(request, env, firestore, origin = null) {
     const url = new URL(request.url);
     const queryInstId = url.searchParams.get('instituteId') || undefined;
+    const appVersion = url.searchParams.get('appVersion') || request.headers.get('X-App-Version');
     const { instituteId } = await authenticateRequest(request, env, queryInstId);
     const service = new SubscriptionService(firestore, env);
-    const status = await service.getSubscriptionStatus(instituteId);
+    const status = await service.getSubscriptionStatus(instituteId, appVersion);
     return jsonResponse({ success: true, refreshed: true, data: status }, 200, origin);
 }
 async function handleBackupQuotaStatus(request, env, firestore, origin = null) {
@@ -3753,6 +5262,7 @@ async function handleBackupQuotaStatus(request, env, firestore, origin = null) {
 async function handleBackupAuthorize(request, env, firestore, origin = null) {
     const body = await parseJsonBody(request);
     const { instituteId } = await authenticateRequest(request, env, body.instituteId);
+    await assertInstituteOperational(firestore, instituteId);
     const operation = assertRequiredString(body.operation, 'operation').toLowerCase();
     const requestId = assertRequiredString(body.requestId ?? request.headers.get('idempotency-key'), 'requestId');
     const quotaService = new BackupQuotaService(firestore, env);
@@ -3762,6 +5272,7 @@ async function handleBackupAuthorize(request, env, firestore, origin = null) {
 async function handleCreateOrder(request, env, firestore, origin = null) {
     const body = await parseJsonBody(request);
     const { user, instituteId } = await authenticateRequest(request, env, body.instituteId);
+    await assertInstituteOperational(firestore, instituteId);
     const planId = assertRequiredString(body.planId, 'planId');
     const isAnnual = Boolean(body.isAnnual);
     const paymentService = new PaymentService(env, firestore);
@@ -4030,6 +5541,257 @@ async function handleAdminTriggerExpiry(request, env, firestore, origin = null) 
     const result = await adminService.processDailyExpirations();
     return jsonResponse({ success: true, result }, 200, origin);
 }
+async function handleAdminGetFeatures(request, env, firestore, origin = null) {
+    await authenticateAdmin(request, env, firestore);
+    const features = await resolveFeatureRegistry(firestore);
+    return jsonResponse({
+        success: true,
+        features,
+        alwaysAccessibleRoutes: ALWAYS_ACCESSIBLE_ROUTES,
+    }, 200, origin);
+}
+async function handleAdminUpdateFeatures(request, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request);
+    const rawFeatures = body.features;
+    if (!rawFeatures || typeof rawFeatures !== 'object' || Array.isArray(rawFeatures)) {
+        throw new AppError('Invalid features payload: object map expected', 400);
+    }
+    const updates = rawFeatures;
+    const { features, previousValue, newValue, updatedKeys } = await updateGlobalFeatureOverrides(firestore, updates, admin.uid);
+    await firestore.createDocument('audit_logs', crypto.randomUUID(), {
+        action: 'GLOBAL_FEATURES_UPDATED',
+        operator: admin.uid,
+        target: 'system_config/features',
+        updatedKeys,
+        previousValue,
+        newValue,
+        createdAt: nowIso(),
+    });
+    return jsonResponse({
+        success: true,
+        features,
+        message: 'Global feature registry updated successfully',
+    }, 200, origin);
+}
+async function handleAdminUpdateInstituteRestrictions(request, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request);
+    const instituteId = assertRequiredString(body.instituteId, 'instituteId');
+    const rawRestrictions = body.restrictedFeatures;
+    if (!rawRestrictions || typeof rawRestrictions !== 'object' || Array.isArray(rawRestrictions)) {
+        throw new AppError('Invalid restrictedFeatures payload: object map expected', 400);
+    }
+    const inst = await firestore.getDocument(`institutes/${instituteId}`);
+    if (!inst) {
+        throw new AppError(`Institute with ID ${instituteId} not found`, 404);
+    }
+    const previousRestrictions = inst.restrictedFeatures || {};
+    const nextRestrictions = {};
+    const now = nowIso();
+    for (const [k, v] of Object.entries(rawRestrictions)) {
+        if (!isKnownFeatureId(k)) {
+            throw new AppError(`Unknown feature ID in restrictedFeatures: ${k}`, 400, 'INVALID_FEATURE_ID');
+        }
+        if (v === false || v === null) {
+            continue; // Explicitly restored
+        }
+        if (typeof v === 'string') {
+            if (!v.trim()) {
+                throw new AppError(`Restriction reason is required for feature: ${k}`, 400, 'REASON_REQUIRED');
+            }
+            nextRestrictions[k] = {
+                restricted: true,
+                reason: v.trim(),
+                createdBy: admin.uid,
+                createdAt: now,
+            };
+        }
+        else if (v && typeof v === 'object') {
+            const obj = v;
+            if (obj.restricted === false)
+                continue;
+            if (obj.restricted === true) {
+                const r = typeof obj.reason === 'string' ? obj.reason.trim() : '';
+                if (!r) {
+                    throw new AppError(`Restriction reason is required for feature: ${k}`, 400, 'REASON_REQUIRED');
+                }
+                let expiresAt;
+                if (typeof obj.expiresAt === 'string' && obj.expiresAt.trim().length > 0) {
+                    const parsed = Date.parse(obj.expiresAt.trim());
+                    if (!Number.isFinite(parsed)) {
+                        throw new AppError(`Invalid expiresAt date for feature: ${k}`, 400, 'INVALID_DATE');
+                    }
+                    expiresAt = new Date(parsed).toISOString();
+                }
+                const prevEntry = (previousRestrictions[k] || {});
+                nextRestrictions[k] = {
+                    restricted: true,
+                    reason: r,
+                    ...(expiresAt ? { expiresAt } : {}),
+                    createdBy: typeof prevEntry.createdBy === 'string' ? prevEntry.createdBy : admin.uid,
+                    createdAt: typeof prevEntry.createdAt === 'string' ? prevEntry.createdAt : now,
+                };
+            }
+        }
+        else {
+            throw new AppError(`Invalid restriction value for feature ${k}: provide { restricted: true, reason }`, 400, 'INVALID_INPUT');
+        }
+    }
+    await firestore.setDocument(`institutes/${instituteId}`, {
+        restrictedFeatures: nextRestrictions,
+        updatedAt: nowIso(),
+    });
+    await firestore.createDocument('audit_logs', crypto.randomUUID(), {
+        action: 'INSTITUTE_RESTRICTIONS_UPDATED',
+        targetInstituteId: instituteId,
+        operator: admin.uid,
+        previousValue: previousRestrictions,
+        newValue: nextRestrictions,
+        restrictedFeatureIds: Object.keys(nextRestrictions),
+        createdAt: nowIso(),
+    });
+    return jsonResponse({
+        success: true,
+        instituteId,
+        restrictedFeatures: nextRestrictions,
+    }, 200, origin);
+}
+async function handleAdminCreateInstitute(request, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request);
+    const id = assertRequiredString(body.id, 'id');
+    const name = assertRequiredString(body.name, 'name');
+    const email = assertRequiredString(body.email, 'email');
+    const phone = typeof body.phone === 'string' ? body.phone : '';
+    const service = new AdminService(firestore);
+    const institute = await service.createInstitute({ id, name, email, phone }, admin.uid);
+    return jsonResponse({ success: true, institute }, 200, origin);
+}
+async function handleAdminUpdateInstitute(request, instituteId, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request);
+    const service = new AdminService(firestore);
+    const result = await service.updateInstituteProfile(instituteId, {
+        ...(typeof body.name === 'string' ? { name: body.name } : {}),
+        ...(typeof body.email === 'string' ? { email: body.email } : {}),
+        ...(typeof body.phone === 'string' ? { phone: body.phone } : {}),
+    }, admin.uid);
+    return jsonResponse({ success: true, data: result }, 200, origin);
+}
+async function handleAdminInstituteLifecycle(request, targetStatus, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request);
+    const instituteId = assertRequiredString(body.instituteId, 'instituteId');
+    const reason = typeof body.reason === 'string' ? body.reason : '';
+    const service = new AdminService(firestore);
+    const result = await service.setInstituteLifecycleStatus(instituteId, targetStatus, reason, admin.uid);
+    return jsonResponse({ success: true, data: result }, 200, origin);
+}
+async function handleAdminDeleteInstitute(request, instituteId, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request);
+    const confirmInstituteId = assertRequiredString(body.confirmInstituteId, 'confirmInstituteId');
+    const reason = assertRequiredString(body.reason, 'reason');
+    const service = new AdminService(firestore);
+    const result = await service.deleteInstitutePermanently(instituteId, confirmInstituteId, reason, admin.uid);
+    return jsonResponse({ success: true, data: result }, 200, origin);
+}
+async function handleAdminListPayments(request, env, firestore, origin = null) {
+    await authenticateAdmin(request, env, firestore);
+    const url = new URL(request.url);
+    const instituteId = url.searchParams.get('instituteId') || undefined;
+    const service = new AdminService(firestore);
+    const data = await service.listPayments(instituteId);
+    return jsonResponse({ success: true, count: data.length, data }, 200, origin);
+}
+async function handleAdminListTrials(request, env, firestore, origin = null) {
+    await authenticateAdmin(request, env, firestore);
+    const url = new URL(request.url);
+    const instituteId = url.searchParams.get('instituteId') || undefined;
+    const service = new AdminService(firestore);
+    const data = await service.listTrials(instituteId);
+    return jsonResponse({ success: true, count: data.length, data }, 200, origin);
+}
+async function handleAdminCancelSubscription(request, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request);
+    const subscriptionId = assertRequiredString(body.subscriptionId, 'subscriptionId');
+    const reason = assertRequiredString(body.reason, 'reason');
+    const service = new AdminService(firestore);
+    const result = await service.cancelSubscription(subscriptionId, reason, admin.uid);
+    return jsonResponse({ success: true, data: result }, 200, origin);
+}
+async function handleAdminRestoreSubscription(request, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request);
+    const subscriptionId = assertRequiredString(body.subscriptionId, 'subscriptionId');
+    const reason = assertRequiredString(body.reason, 'reason');
+    const service = new AdminService(firestore);
+    const result = await service.restoreSubscription(subscriptionId, reason, admin.uid);
+    return jsonResponse({ success: true, data: result }, 200, origin);
+}
+async function handleAdminRevalidateLicense(request, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request);
+    const instituteId = assertRequiredString(body.instituteId, 'instituteId');
+    const reason = assertRequiredString(body.reason, 'reason');
+    const subService = new SubscriptionService(firestore, env);
+    const status = await subService.getSubscriptionStatus(instituteId);
+    await firestore.setDocument(`subscription_audit_logs/log_${Date.now()}_lic`, {
+        action: 'ADMIN_LICENSE_REVALIDATED',
+        instituteId,
+        performedBy: admin.uid,
+        oldValue: status.status,
+        newValue: `${status.status} (${status.signedLicense.keyId})`,
+        reason,
+        timestamp: nowIso(),
+    });
+    return jsonResponse({ success: true, data: status }, 200, origin);
+}
+async function handleAdminReconcilePayment(request, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request);
+    const targetId = assertRequiredString(body.targetId, 'targetId');
+    const note = assertRequiredString(body.note, 'note');
+    const service = new AdminService(firestore);
+    const result = await service.reconcilePayment(targetId, note, admin.uid);
+    return jsonResponse({ success: true, data: result }, 200, origin);
+}
+async function handleAdminGetAppConfig(request, env, firestore, origin = null) {
+    await authenticateAdmin(request, env, firestore);
+    const config = await resolveAppConfig(firestore);
+    return jsonResponse({ success: true, config }, 200, origin);
+}
+async function handleAdminUpdateAppConfig(request, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request);
+    const rawConfig = (body.config && typeof body.config === 'object' ? body.config : body);
+    const config = await updateAppConfig(firestore, rawConfig, admin.uid);
+    return jsonResponse({ success: true, config, message: 'App configuration updated.' }, 200, origin);
+}
+async function handleAdminListAnnouncements(request, env, firestore, origin = null) {
+    await authenticateAdmin(request, env, firestore);
+    const announcements = await listAnnouncements(firestore);
+    return jsonResponse({ success: true, announcements }, 200, origin);
+}
+async function handleAdminSaveAnnouncement(request, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request);
+    const announcement = await saveAnnouncement(firestore, body, admin.uid);
+    return jsonResponse({ success: true, announcement, message: 'Announcement saved.' }, 200, origin);
+}
+async function handleAdminPreviewAnnouncement(request, env, firestore, origin = null) {
+    await authenticateAdmin(request, env, firestore);
+    const body = await parseJsonBody(request);
+    const preview = await previewAnnouncementAudience(firestore, body);
+    return jsonResponse({ success: true, ...preview }, 200, origin);
+}
+async function handleAdminDeleteAnnouncement(request, announcementId, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    const result = await deleteAnnouncement(firestore, announcementId, admin.uid);
+    return jsonResponse({ success: true, ...result }, 200, origin);
+}
 
 // === src/index.ts ===
 export default {
@@ -4083,7 +5845,10 @@ export default {
         else if (path === '/subscription/webhook') {
             rateLimitResult = await createRateLimiter(env, 'subscription')(request, rateLimitKeys.byIp);
         }
-        else if ((path.startsWith('/subscription/') && path !== '/subscription/plans') || path.startsWith('/backup/')) {
+        else if ((path.startsWith('/subscription/') &&
+            path !== '/subscription/plans' &&
+            path !== '/subscription/features') ||
+            path.startsWith('/backup/')) {
             rateLimitResult = await createRateLimiter(env, 'subscription')(request, rateLimitKeys.byUserId);
         }
         else {
@@ -4115,6 +5880,12 @@ export default {
             }
             if (path === '/subscription/plans' && method === 'GET') {
                 return await handlePlans(firestore, allowOrigin);
+            }
+            if (path === '/subscription/features' && method === 'GET') {
+                return await handleFeatures(firestore, allowOrigin);
+            }
+            if (path === '/app/config' && method === 'GET') {
+                return await handlePublicAppConfig(request, firestore, allowOrigin);
             }
             // Subscription authenticated routes
             if (path === '/subscription/status' && method === 'GET') {
@@ -4156,6 +5927,32 @@ export default {
             if (path === '/admin/institutes' && method === 'GET') {
                 return await handleAdminInstitutes(request, env, firestore, allowOrigin);
             }
+            if (path === '/admin/institutes' && method === 'POST') {
+                return await handleAdminCreateInstitute(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/institutes/suspend' && method === 'POST') {
+                return await handleAdminInstituteLifecycle(request, 'suspended', env, firestore, allowOrigin);
+            }
+            if (path === '/admin/institutes/reactivate' && method === 'POST') {
+                return await handleAdminInstituteLifecycle(request, 'active', env, firestore, allowOrigin);
+            }
+            if (path === '/admin/institutes/archive' && method === 'POST') {
+                return await handleAdminInstituteLifecycle(request, 'archived', env, firestore, allowOrigin);
+            }
+            if (path === '/admin/institutes/restore' && method === 'POST') {
+                return await handleAdminInstituteLifecycle(request, 'active', env, firestore, allowOrigin);
+            }
+            if (path.startsWith('/admin/institutes/') && path !== '/admin/institutes/restrictions') {
+                const instId = decodeURIComponent(path.substring('/admin/institutes/'.length));
+                if (instId && !instId.includes('/')) {
+                    if (method === 'PUT') {
+                        return await handleAdminUpdateInstitute(request, instId, env, firestore, allowOrigin);
+                    }
+                    if (method === 'DELETE') {
+                        return await handleAdminDeleteInstitute(request, instId, env, firestore, allowOrigin);
+                    }
+                }
+            }
             if (path === '/admin/subscriptions' && method === 'GET') {
                 return await handleAdminSubscriptions(request, env, firestore, allowOrigin);
             }
@@ -4174,6 +5971,45 @@ export default {
             }
             if (path === '/admin/subscriptions/revoke' && method === 'POST') {
                 return await handleAdminRevokeSubscription(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/subscriptions/cancel' && method === 'POST') {
+                return await handleAdminCancelSubscription(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/subscriptions/restore' && method === 'POST') {
+                return await handleAdminRestoreSubscription(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/payments' && method === 'GET') {
+                return await handleAdminListPayments(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/payments/reconcile' && method === 'POST') {
+                return await handleAdminReconcilePayment(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/trials' && method === 'GET') {
+                return await handleAdminListTrials(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/licenses/revalidate' && method === 'POST') {
+                return await handleAdminRevalidateLicense(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/app-config' && method === 'GET') {
+                return await handleAdminGetAppConfig(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/app-config' && method === 'POST') {
+                return await handleAdminUpdateAppConfig(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/announcements' && method === 'GET') {
+                return await handleAdminListAnnouncements(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/announcements' && method === 'POST') {
+                return await handleAdminSaveAnnouncement(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/announcements/preview' && method === 'POST') {
+                return await handleAdminPreviewAnnouncement(request, env, firestore, allowOrigin);
+            }
+            if (path.startsWith('/admin/announcements/') && method === 'DELETE') {
+                const annId = decodeURIComponent(path.substring('/admin/announcements/'.length));
+                if (annId && !annId.includes('/')) {
+                    return await handleAdminDeleteAnnouncement(request, annId, env, firestore, allowOrigin);
+                }
             }
             if (path === '/admin/plans' && method === 'GET') {
                 return await handleAdminGetPlans(request, env, firestore, allowOrigin);
@@ -4210,6 +6046,15 @@ export default {
             if (path === '/admin/cron/trigger-expiry' && method === 'POST') {
                 return await handleAdminTriggerExpiry(request, env, firestore, allowOrigin);
             }
+            if (path === '/admin/features' && method === 'GET') {
+                return await handleAdminGetFeatures(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/features' && method === 'POST') {
+                return await handleAdminUpdateFeatures(request, env, firestore, allowOrigin);
+            }
+            if (path === '/admin/institutes/restrictions' && method === 'POST') {
+                return await handleAdminUpdateInstituteRestrictions(request, env, firestore, allowOrigin);
+            }
             // Not found
             return new Response(JSON.stringify({
                 success: false,
@@ -4243,4 +6088,4 @@ export default {
         }));
     },
 };
-export { SubscriptionService, TrialService, BackupQuotaService, PaymentService, ExpiryService, AdminService, AnalyticsService, FirestoreClient, SUBSCRIPTION_PLANS, DEFAULT_TRIAL_DAYS, timingSafeEqualBytes, timingSafeEqualStrings, hexToBytes, verifySignatureConstantTime, rateLimitKeys, };
+export { SubscriptionService, TrialService, BackupQuotaService, PaymentService, ExpiryService, AdminService, AnalyticsService, FirestoreClient, SUBSCRIPTION_PLANS, SCREEN_KEYS, FEATURE_KEYS, CANONICAL_FEATURES, isKnownFeatureId, resolveEffectiveEntitlements, updateGlobalFeatureOverrides, handleAdminUpdateFeatures, handleAdminUpdateInstituteRestrictions, handleAdminRevalidateLicense, resolveAppConfig, updateAppConfig, listAnnouncements, listActiveAnnouncementsForInstitute, previewAnnouncementAudience, saveAnnouncement, deleteAnnouncement, normalizePlanDef, sanitizePlanPayload, createDynamicPlan, updateDynamicPlan, setDynamicPlanStatus, deleteOrArchiveDynamicPlan, DEFAULT_TRIAL_DAYS, timingSafeEqualBytes, timingSafeEqualStrings, hexToBytes, verifySignatureConstantTime, rateLimitKeys, };

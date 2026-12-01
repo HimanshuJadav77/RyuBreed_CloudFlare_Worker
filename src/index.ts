@@ -1,4 +1,29 @@
-import { Env, SUBSCRIPTION_PLANS, DEFAULT_TRIAL_DAYS } from './config';
+import { Env, FEATURE_KEYS, SCREEN_KEYS, SUBSCRIPTION_PLANS, DEFAULT_TRIAL_DAYS } from './config';
+import {
+  resolveAppConfig,
+  updateAppConfig,
+} from './subscription/app-config';
+import {
+  deleteAnnouncement,
+  listAnnouncements,
+  listActiveAnnouncementsForInstitute,
+  previewAnnouncementAudience,
+  saveAnnouncement,
+} from './subscription/announcements';
+import {
+  CANONICAL_FEATURES,
+  isKnownFeatureId,
+  resolveEffectiveEntitlements,
+  updateGlobalFeatureOverrides,
+} from './subscription/feature-registry';
+import {
+  createDynamicPlan,
+  deleteOrArchiveDynamicPlan,
+  normalizePlanDef,
+  sanitizePlanPayload,
+  setDynamicPlanStatus,
+  updateDynamicPlan,
+} from './subscription/plans';
 import { FirestoreClient } from './firebase/firestore';
 import { SubscriptionService } from './subscription/subscription-service';
 import { TrialService } from './subscription/trial-service';
@@ -14,7 +39,7 @@ import { ExpiryService } from './subscription/expiry-service';
 import { AdminService } from './admin/admin-service';
 import { AnalyticsService } from './admin/analytics-service';
 import { handleCors, resolveCorsOrigin, errorResponse } from './utils/response';
-import { handleHealth, handlePlans } from './routes/public-routes';
+import { handleHealth, handlePlans, handleFeatures, handlePublicAppConfig } from './routes/public-routes';
 import {
   handleSubscriptionStatus,
   handleStartTrial,
@@ -43,6 +68,25 @@ import {
   handleAdminDeletePlan,
   handleAdminUpdatePlans,
   handleAdminTriggerExpiry,
+  handleAdminGetFeatures,
+  handleAdminUpdateFeatures,
+  handleAdminUpdateInstituteRestrictions,
+  handleAdminCreateInstitute,
+  handleAdminUpdateInstitute,
+  handleAdminInstituteLifecycle,
+  handleAdminDeleteInstitute,
+  handleAdminListPayments,
+  handleAdminListTrials,
+  handleAdminCancelSubscription,
+  handleAdminRestoreSubscription,
+  handleAdminRevalidateLicense,
+  handleAdminReconcilePayment,
+  handleAdminGetAppConfig,
+  handleAdminUpdateAppConfig,
+  handleAdminListAnnouncements,
+  handleAdminSaveAnnouncement,
+  handleAdminPreviewAnnouncement,
+  handleAdminDeleteAnnouncement,
 } from './routes/admin-routes';
 import { createRateLimiter, rateLimitKeys } from './utils/rate-limiter';
 
@@ -106,7 +150,12 @@ export default {
       rateLimitResult = await createRateLimiter(env, 'admin')(request, rateLimitKeys.byUserId);
     } else if (path === '/subscription/webhook') {
       rateLimitResult = await createRateLimiter(env, 'subscription')(request, rateLimitKeys.byIp);
-    } else if ((path.startsWith('/subscription/') && path !== '/subscription/plans') || path.startsWith('/backup/')) {
+    } else if (
+      (path.startsWith('/subscription/') &&
+        path !== '/subscription/plans' &&
+        path !== '/subscription/features') ||
+      path.startsWith('/backup/')
+    ) {
       rateLimitResult = await createRateLimiter(env, 'subscription')(request, rateLimitKeys.byUserId);
     } else {
       rateLimitResult = await createRateLimiter(env, 'public')(request, rateLimitKeys.byIp);
@@ -143,6 +192,12 @@ export default {
       }
       if (path === '/subscription/plans' && method === 'GET') {
         return await handlePlans(firestore, allowOrigin);
+      }
+      if (path === '/subscription/features' && method === 'GET') {
+        return await handleFeatures(firestore, allowOrigin);
+      }
+      if (path === '/app/config' && method === 'GET') {
+        return await handlePublicAppConfig(request, firestore, allowOrigin);
       }
 
       // Subscription authenticated routes
@@ -189,6 +244,32 @@ export default {
       if (path === '/admin/institutes' && method === 'GET') {
         return await handleAdminInstitutes(request, env, firestore, allowOrigin);
       }
+      if (path === '/admin/institutes' && method === 'POST') {
+        return await handleAdminCreateInstitute(request, env, firestore, allowOrigin);
+      }
+      if (path === '/admin/institutes/suspend' && method === 'POST') {
+        return await handleAdminInstituteLifecycle(request, 'suspended', env, firestore, allowOrigin);
+      }
+      if (path === '/admin/institutes/reactivate' && method === 'POST') {
+        return await handleAdminInstituteLifecycle(request, 'active', env, firestore, allowOrigin);
+      }
+      if (path === '/admin/institutes/archive' && method === 'POST') {
+        return await handleAdminInstituteLifecycle(request, 'archived', env, firestore, allowOrigin);
+      }
+      if (path === '/admin/institutes/restore' && method === 'POST') {
+        return await handleAdminInstituteLifecycle(request, 'active', env, firestore, allowOrigin);
+      }
+      if (path.startsWith('/admin/institutes/') && path !== '/admin/institutes/restrictions') {
+        const instId = decodeURIComponent(path.substring('/admin/institutes/'.length));
+        if (instId && !instId.includes('/')) {
+          if (method === 'PUT') {
+            return await handleAdminUpdateInstitute(request, instId, env, firestore, allowOrigin);
+          }
+          if (method === 'DELETE') {
+            return await handleAdminDeleteInstitute(request, instId, env, firestore, allowOrigin);
+          }
+        }
+      }
       if (path === '/admin/subscriptions' && method === 'GET') {
         return await handleAdminSubscriptions(request, env, firestore, allowOrigin);
       }
@@ -207,6 +288,45 @@ export default {
       }
       if (path === '/admin/subscriptions/revoke' && method === 'POST') {
         return await handleAdminRevokeSubscription(request, env, firestore, allowOrigin);
+      }
+      if (path === '/admin/subscriptions/cancel' && method === 'POST') {
+        return await handleAdminCancelSubscription(request, env, firestore, allowOrigin);
+      }
+      if (path === '/admin/subscriptions/restore' && method === 'POST') {
+        return await handleAdminRestoreSubscription(request, env, firestore, allowOrigin);
+      }
+      if (path === '/admin/payments' && method === 'GET') {
+        return await handleAdminListPayments(request, env, firestore, allowOrigin);
+      }
+      if (path === '/admin/payments/reconcile' && method === 'POST') {
+        return await handleAdminReconcilePayment(request, env, firestore, allowOrigin);
+      }
+      if (path === '/admin/trials' && method === 'GET') {
+        return await handleAdminListTrials(request, env, firestore, allowOrigin);
+      }
+      if (path === '/admin/licenses/revalidate' && method === 'POST') {
+        return await handleAdminRevalidateLicense(request, env, firestore, allowOrigin);
+      }
+      if (path === '/admin/app-config' && method === 'GET') {
+        return await handleAdminGetAppConfig(request, env, firestore, allowOrigin);
+      }
+      if (path === '/admin/app-config' && method === 'POST') {
+        return await handleAdminUpdateAppConfig(request, env, firestore, allowOrigin);
+      }
+      if (path === '/admin/announcements' && method === 'GET') {
+        return await handleAdminListAnnouncements(request, env, firestore, allowOrigin);
+      }
+      if (path === '/admin/announcements' && method === 'POST') {
+        return await handleAdminSaveAnnouncement(request, env, firestore, allowOrigin);
+      }
+      if (path === '/admin/announcements/preview' && method === 'POST') {
+        return await handleAdminPreviewAnnouncement(request, env, firestore, allowOrigin);
+      }
+      if (path.startsWith('/admin/announcements/') && method === 'DELETE') {
+        const annId = decodeURIComponent(path.substring('/admin/announcements/'.length));
+        if (annId && !annId.includes('/')) {
+          return await handleAdminDeleteAnnouncement(request, annId, env, firestore, allowOrigin);
+        }
       }
       if (path === '/admin/plans' && method === 'GET') {
         return await handleAdminGetPlans(request, env, firestore, allowOrigin);
@@ -242,6 +362,15 @@ export default {
       }
       if (path === '/admin/cron/trigger-expiry' && method === 'POST') {
         return await handleAdminTriggerExpiry(request, env, firestore, allowOrigin);
+      }
+      if (path === '/admin/features' && method === 'GET') {
+        return await handleAdminGetFeatures(request, env, firestore, allowOrigin);
+      }
+      if (path === '/admin/features' && method === 'POST') {
+        return await handleAdminUpdateFeatures(request, env, firestore, allowOrigin);
+      }
+      if (path === '/admin/institutes/restrictions' && method === 'POST') {
+        return await handleAdminUpdateInstituteRestrictions(request, env, firestore, allowOrigin);
       }
 
       // Not found
@@ -296,6 +425,28 @@ export {
   AnalyticsService,
   FirestoreClient,
   SUBSCRIPTION_PLANS,
+  SCREEN_KEYS,
+  FEATURE_KEYS,
+  CANONICAL_FEATURES,
+  isKnownFeatureId,
+  resolveEffectiveEntitlements,
+  updateGlobalFeatureOverrides,
+  handleAdminUpdateFeatures,
+  handleAdminUpdateInstituteRestrictions,
+  handleAdminRevalidateLicense,
+  resolveAppConfig,
+  updateAppConfig,
+  listAnnouncements,
+  listActiveAnnouncementsForInstitute,
+  previewAnnouncementAudience,
+  saveAnnouncement,
+  deleteAnnouncement,
+  normalizePlanDef,
+  sanitizePlanPayload,
+  createDynamicPlan,
+  updateDynamicPlan,
+  setDynamicPlanStatus,
+  deleteOrArchiveDynamicPlan,
   DEFAULT_TRIAL_DAYS,
   timingSafeEqualBytes,
   timingSafeEqualStrings,

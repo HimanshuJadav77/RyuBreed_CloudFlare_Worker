@@ -1,0 +1,297 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import worker, {
+  CANONICAL_FEATURES,
+  SUBSCRIPTION_PLANS,
+  resolveEffectiveEntitlements,
+  resolveAppConfig,
+  updateAppConfig,
+  listAnnouncements,
+  listActiveAnnouncementsForInstitute,
+  previewAnnouncementAudience,
+  saveAnnouncement,
+  deleteAnnouncement,
+} from '../worker.js';
+
+function createMockFs(initialDocs = {}) {
+  const docs = new Map(Object.entries(initialDocs));
+  return {
+    docs,
+    async getDocument(path) {
+      return docs.get(path) ?? null;
+    },
+    async setDocument(path, data) {
+      docs.set(path, data);
+    },
+    async runQuery(collection) {
+      const results = [];
+      for (const [key, val] of docs.entries()) {
+        if (key.startsWith(`${collection}/`)) {
+          results.push({ _id: key.slice(collection.length + 1), ...val });
+        }
+      }
+      return results;
+    },
+  };
+}
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 2));
+
+test('Phase 7: temporary institute restriction expiry restores only manual restriction while preserving plan and global limits', () => {
+  const plan = SUBSCRIPTION_PLANS.find((p) => p.id === 'core99');
+  assert.ok(plan);
+  const pastIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const futureIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+
+  // Globally disable 'homework' to verify global limit is preserved even when manual restriction expires.
+  const registry = CANONICAL_FEATURES.map((f) =>
+    f.feature_id === 'homework' ? { ...f, status: 'disabled', enabled: false } : f
+  );
+
+  // 'fees' is 'full' in core99 and globally enabled; expired manual restriction should restore it.
+  // 'attendance' is 'full' in core99 and globally enabled; active future manual restriction should keep it read_only.
+  // 'homework' is globally disabled; expired manual restriction must NOT unlock it.
+  const effective = resolveEffectiveEntitlements({
+    registry,
+    screenPermissions: { ...plan.screenPermissions },
+    featurePermissions: { ...plan.featurePermissions },
+    quotas: { ...plan.quotas },
+    instituteRestrictions: {
+      fees: {
+        restricted: true,
+        reason: 'Temporary review',
+        expiresAt: pastIso,
+        createdBy: 'super_1',
+        createdAt: pastIso,
+      },
+      attendance: {
+        restricted: true,
+        reason: 'Active restriction',
+        expiresAt: futureIso,
+        createdBy: 'super_1',
+        createdAt: pastIso,
+      },
+      homework: {
+        restricted: true,
+        reason: 'Expired manual lock',
+        expiresAt: pastIso,
+        createdBy: 'super_1',
+        createdAt: pastIso,
+      },
+    },
+    appVersion: '9.9.9',
+    isSubscriptionValid: true,
+  });
+
+  assert.equal(effective.effectiveScreens.fees, 'full');
+  assert.equal(effective.effectiveScreens.attendance, 'locked');
+  assert.equal(effective.effectiveFeatures.homework, 'locked');
+});
+
+test('Phase 7: updateAppConfig validates keys/types/semver/URLs/ranges, preserves essentialMaintenanceRoutes, and logs audit', async () => {
+  const fs = createMockFs();
+
+  await assert.rejects(
+    () => updateAppConfig(fs, { unknownSetting: true }, 'admin_1'),
+    /Unknown or disallowed app configuration key/
+  );
+  await assert.rejects(
+    () => updateAppConfig(fs, { essentialMaintenanceRoutes: ['/hacked'] }, 'admin_1'),
+    /Unknown or disallowed app configuration key/
+  );
+  await assert.rejects(
+    () => updateAppConfig(fs, { minimumSupportedAppVersion: '1.2' }, 'admin_1'),
+    /semantic version X\.Y\.Z/
+  );
+  await assert.rejects(
+    () => updateAppConfig(fs, { helpUrl: 'javascript:alert(1)' }, 'admin_1'),
+    /valid http:\/\/ or https:\/\/ URL/
+  );
+  await assert.rejects(
+    () => updateAppConfig(fs, { defaultDailyBackupLimit: 999 }, 'admin_1'),
+    /between 0 and 100/
+  );
+
+  const updated = await updateAppConfig(
+    fs,
+    {
+      minimumSupportedAppVersion: '2.1.0',
+      maintenanceMode: true,
+      maintenanceMessage: 'Scheduled maintenance <window>',
+      helpUrl: 'https://help.ryubreed.com/docs',
+      defaultDailyBackupLimit: 5,
+    },
+    'admin_1'
+  );
+
+  assert.equal(updated.minimumSupportedAppVersion, '2.1.0');
+  assert.equal(updated.maintenanceMode, true);
+  assert.equal(updated.maintenanceMessage, 'Scheduled maintenance <window>');
+  assert.equal(updated.helpUrl, 'https://help.ryubreed.com/docs');
+  assert.equal(updated.defaultDailyBackupLimit, 5);
+  assert.ok(Array.isArray(updated.essentialMaintenanceRoutes));
+  assert.ok(updated.essentialMaintenanceRoutes.includes('/profile'));
+  assert.ok(updated.essentialMaintenanceRoutes.includes('/subscription'));
+
+  const resolved = await resolveAppConfig(fs);
+  assert.equal(resolved.minimumSupportedAppVersion, '2.1.0');
+  assert.equal(resolved.maintenanceMode, true);
+
+  const audits = await fs.runQuery('subscription_audit_logs');
+  assert.equal(audits.some((a) => a.action === 'APP_CONFIG_UPDATED' && a.performedBy === 'admin_1'), true);
+});
+
+test('Phase 7: announcements enforce targeting, lifecycle filtering, HTML sanitization, in_app channel, and audit logs', async () => {
+  const fs = createMockFs();
+  const past = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+  const future = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+
+  const publishedAll = await saveAnnouncement(
+    fs,
+    {
+      title: 'System <b>Update</b>',
+      message: 'Maintenance <script>alert(1)</script> tonight.',
+      status: 'published',
+      targetType: 'all',
+      startsAt: past,
+      endsAt: future,
+    },
+    'admin_1'
+  );
+  assert.equal(publishedAll.deliveryChannel, 'in_app');
+  assert.equal(publishedAll.title.includes('<'), false);
+  assert.equal(publishedAll.message.includes('<'), false);
+
+  await tick();
+  await saveAnnouncement(
+    fs,
+    {
+      title: 'Targeted Notice',
+      message: 'Only for inst_A',
+      status: 'published',
+      targetType: 'selected',
+      targetInstituteIds: ['inst_A'],
+      startsAt: past,
+      endsAt: future,
+    },
+    'admin_1'
+  );
+
+  await tick();
+  await saveAnnouncement(
+    fs,
+    {
+      title: 'Draft Notice',
+      message: 'Not published yet',
+      status: 'draft',
+      targetType: 'all',
+    },
+    'admin_1'
+  );
+
+  await tick();
+  await saveAnnouncement(
+    fs,
+    {
+      title: 'Cancelled Notice',
+      message: 'Cancelled',
+      status: 'cancelled',
+      targetType: 'all',
+    },
+    'admin_1'
+  );
+
+  await tick();
+  await saveAnnouncement(
+    fs,
+    {
+      title: 'Expired Notice',
+      message: 'Already ended',
+      status: 'published',
+      targetType: 'all',
+      startsAt: new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString(),
+      endsAt: past,
+    },
+    'admin_1'
+  );
+
+  const allAdmin = await listAnnouncements(fs, 20);
+  assert.equal(allAdmin.length, 5);
+  assert.equal(allAdmin.find((a) => a.title === 'Expired Notice')?.status, 'expired');
+
+  const activeA = await listActiveAnnouncementsForInstitute(fs, 'inst_A');
+  assert.equal(activeA.length, 2);
+  assert.equal(activeA.every((a) => a.deliveryChannel === 'in_app'), true);
+
+  const activeB = await listActiveAnnouncementsForInstitute(fs, 'inst_B');
+  assert.equal(activeB.length, 1);
+  assert.equal(activeB[0].title, 'System bUpdate/b');
+
+  const audits = await fs.runQuery('subscription_audit_logs');
+  assert.equal(audits.some((a) => a.action === 'ANNOUNCEMENT_PUBLISHED'), true);
+  assert.equal(audits.some((a) => a.action === 'ANNOUNCEMENT_CANCELLED'), true);
+});
+
+test('Phase 7: GET /app/config returns validated config and active announcements list', async () => {
+  const mockEnv = {
+    FIREBASE_PROJECT_ID: 'test-project-id',
+    FIREBASE_CLIENT_EMAIL: 'test@test-project-id.iam.gserviceaccount.com',
+    FIREBASE_PRIVATE_KEY: '-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC...\n-----END PRIVATE KEY-----\n',
+    PUBLIC_APP_ORIGIN: '*',
+  };
+  const req = new Request('https://api.ryubreed.com/app/config?instituteId=inst_1', {
+    method: 'GET',
+  });
+  const res = await worker.fetch(req, mockEnv, {});
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.success, true);
+  assert.equal(typeof body.config.minimumSupportedAppVersion, 'string');
+  assert.equal(typeof body.config.maintenanceMode, 'boolean');
+  assert.equal(Array.isArray(body.config.essentialMaintenanceRoutes), true);
+  assert.equal(Array.isArray(body.announcements), true);
+});
+
+test('Dynamic Notifications: plan/trial/active/expired targeting, audience preview, dismissible, and deletion audit', async () => {
+  const fs = createMockFs({
+    'institutes/inst_core': { instituteId: 'inst_core', planTier: 'core99', activeSubscriptionId: 'sub_core' },
+    'subscriptions/sub_core': { instituteId: 'inst_core', planId: 'core99', status: 'active' },
+    'institutes/inst_trial': { instituteId: 'inst_trial', planTier: 'free', activeSubscriptionId: 'sub_trial' },
+    'subscriptions/sub_trial': { instituteId: 'inst_trial', planId: 'smart199', status: 'trial' },
+    'institutes/inst_revoked': { instituteId: 'inst_revoked', planTier: 'core99', activeSubscriptionId: 'sub_rev' },
+    'subscriptions/sub_rev': { instituteId: 'inst_revoked', planId: 'core99', status: 'revoked' },
+  });
+
+  const planPreview = await previewAnnouncementAudience(fs, {
+    targetType: 'plan',
+    targetPlanIds: ['core99'],
+  });
+  assert.equal(planPreview.estimatedCount, 2);
+
+  const trialPreview = await previewAnnouncementAudience(fs, { targetType: 'trial' });
+  assert.equal(trialPreview.estimatedCount, 1);
+  assert.deepEqual(trialPreview.matchedInstituteIds, ['inst_trial']);
+
+  const savedPlanAnn = await saveAnnouncement(
+    fs,
+    {
+      title: 'Core99 Notice',
+      message: 'For core99 subscribers only',
+      status: 'published',
+      targetType: 'plan',
+      targetPlanIds: ['core99'],
+      dismissible: false,
+    },
+    'admin_1'
+  );
+  assert.equal(savedPlanAnn.dismissible, false);
+
+  const coreList = await listActiveAnnouncementsForInstitute(fs, 'inst_core');
+  assert.equal(coreList.length, 1);
+  const trialList = await listActiveAnnouncementsForInstitute(fs, 'inst_trial');
+  assert.equal(trialList.length, 0);
+
+  await deleteAnnouncement(fs, savedPlanAnn.id, 'admin_1');
+  const audits = await fs.runQuery('subscription_audit_logs');
+  assert.equal(audits.some((a) => a.action === 'ANNOUNCEMENT_DELETED'), true);
+});
