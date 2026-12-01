@@ -128,7 +128,7 @@ export class SubscriptionService {
         endAt?: string;
         licenseKey?: string;
         planSnapshot?: Record<string, unknown>;
-      }>(`subscriptions/${institute.activeSubscriptionId}`);
+      }>(`subscriptions/${institute.activeSubscriptionId}`).catch(() => null);
 
       if (sub) {
         planId = sub.planId || planId;
@@ -140,7 +140,32 @@ export class SubscriptionService {
           storedPlanSnapshot = normalizePlanDef(sub.planSnapshot);
         }
       }
-    } else if (status === 'trial') {
+    }
+
+    // Fallback: Check current license doc if sub doc did not supply valid dates/plan
+    if (!endAt || !planId) {
+      const currentLicense = await this.firestore
+        .getDocument<{
+          planId?: string;
+          status?: string;
+          activatedAt?: string;
+          validUntil?: string;
+          licenseKey?: string;
+        }>(`institutes/${instituteId}/license/current`)
+        .catch(() => null);
+
+      if (currentLicense) {
+        planId = currentLicense.planId || planId;
+        if (currentLicense.status && status !== 'revoked') {
+          status = currentLicense.status as AuthoritativeSubscriptionStatus['status'];
+        }
+        startAt = startAt || currentLicense.activatedAt || null;
+        endAt = endAt || currentLicense.validUntil || null;
+        licenseKey = licenseKey || currentLicense.licenseKey || null;
+      }
+    }
+
+    if (!endAt && status === 'trial') {
       startAt = institute.trialStartedAt || null;
       endAt = institute.trialEndsAt || null;
       if (!planId) {

@@ -1807,7 +1807,7 @@ class SubscriptionService {
         }
         // Check active subscription record
         if (institute.activeSubscriptionId) {
-            const sub = await this.firestore.getDocument(`subscriptions/${institute.activeSubscriptionId}`);
+            const sub = await this.firestore.getDocument(`subscriptions/${institute.activeSubscriptionId}`).catch(() => null);
             if (sub) {
                 planId = sub.planId || planId;
                 status = sub.status || status;
@@ -1819,7 +1819,22 @@ class SubscriptionService {
                 }
             }
         }
-        else if (status === 'trial') {
+        // Fallback: Check current license doc if sub doc did not supply valid dates/plan
+        if (!endAt || !planId) {
+            const currentLicense = await this.firestore
+                .getDocument(`institutes/${instituteId}/license/current`)
+                .catch(() => null);
+            if (currentLicense) {
+                planId = currentLicense.planId || planId;
+                if (currentLicense.status && status !== 'revoked') {
+                    status = currentLicense.status;
+                }
+                startAt = startAt || currentLicense.activatedAt || null;
+                endAt = endAt || currentLicense.validUntil || null;
+                licenseKey = licenseKey || currentLicense.licenseKey || null;
+            }
+        }
+        if (!endAt && status === 'trial') {
             startAt = institute.trialStartedAt || null;
             endAt = institute.trialEndsAt || null;
             if (!planId) {
@@ -3319,7 +3334,7 @@ class AdminService {
         });
         const matchedPlan = findPlanById(plans, planTier, {
             allowInactiveOrArchived: true,
-            fallbackFirst: true,
+            fallbackFirst: false,
         });
         if (!matchedPlan) {
             throw new AppError(`Subscription plan '${planTier}' not found`, 404, 'PLAN_NOT_FOUND');
@@ -3528,7 +3543,7 @@ class AdminService {
                 update: {
                     name: `institutes/${trialInstId}/license/current`,
                     fields: {
-                        status: 'active',
+                        status: 'trial',
                         isTrial: true,
                         validUntil: newEnd.toISOString(),
                         updatedAt: nowIso(),

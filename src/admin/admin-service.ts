@@ -69,7 +69,7 @@ export class AdminService {
     });
     const matchedPlan = findPlanById(plans, planTier, {
       allowInactiveOrArchived: true,
-      fallbackFirst: true,
+      fallbackFirst: false,
     });
     if (!matchedPlan) {
       throw new AppError(`Subscription plan '${planTier}' not found`, 404, 'PLAN_NOT_FOUND');
@@ -297,7 +297,7 @@ export class AdminService {
         update: {
           name: `institutes/${trialInstId}/license/current`,
           fields: {
-            status: 'active',
+            status: 'trial',
             isTrial: true,
             validUntil: newEnd.toISOString(),
             updatedAt: nowIso(),
