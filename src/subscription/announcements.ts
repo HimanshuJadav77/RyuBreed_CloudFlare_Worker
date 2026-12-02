@@ -1,4 +1,6 @@
+import { Env } from '../config';
 import { FirestoreClient } from '../firebase/firestore';
+import { FcmNotificationPayload, sendFcmNotifications } from '../firebase/fcm';
 import { AppError, NotFoundError } from '../utils/errors';
 import { nowIso } from '../utils/dates';
 
@@ -10,8 +12,18 @@ export type AnnouncementTargetType =
   | 'plan'
   | 'trial'
   | 'active'
-  | 'expired_or_revoked';
+  | 'expired_or_revoked'
+  | 'expiring_soon';
 export type AnnouncementStatus = 'draft' | 'scheduled' | 'published' | 'expired' | 'cancelled';
+export type AnnouncementDeliveryChannel = 'in_app' | 'fcm' | 'both';
+export type AnnouncementPushStatus =
+  | 'not_requested'
+  | 'pending'
+  | 'sending'
+  | 'sent'
+  | 'partial'
+  | 'failed'
+  | 'skipped';
 
 export interface SystemAnnouncement {
   id: string;
@@ -27,11 +39,19 @@ export interface SystemAnnouncement {
   dismissible: boolean;
   startsAt: string | null;
   endsAt: string | null;
-  deliveryChannel: 'in_app';
+  deliveryChannel: AnnouncementDeliveryChannel;
+  expiringWithinDays: number;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
   publishedAt?: string | null;
+  pushStatus: AnnouncementPushStatus;
+  pushSentAt: string | null;
+  pushRecipients: number;
+  pushDeviceCount: number;
+  pushDelivered: number;
+  pushFailed: number;
+  lastPushError: string | null;
 }
 
 const VALID_TYPES = new Set(['announcement', 'maintenance', 'subscription_reminder']);
@@ -44,7 +64,11 @@ const VALID_TARGET_TYPES = new Set([
   'trial',
   'active',
   'expired_or_revoked',
+  'expiring_soon',
 ]);
+const VALID_DELIVERY_CHANNELS = new Set(['in_app', 'fcm', 'both']);
+const DEFAULT_EXPIRING_WITHIN_DAYS = 7;
+const MAX_PUSH_RECIPIENTS = 500;
 
 function sanitizeText(raw: string): string {
   return raw.replace(/[<>]/g, '').trim();
@@ -55,10 +79,35 @@ function normalizeTargetType(raw: unknown): AnnouncementTargetType {
   return VALID_TARGET_TYPES.has(str) ? (str as AnnouncementTargetType) : 'all';
 }
 
+function normalizeDeliveryChannel(
+  raw: unknown,
+  fallback: AnnouncementDeliveryChannel = 'in_app'
+): AnnouncementDeliveryChannel {
+  const str = typeof raw === 'string' ? raw.trim() : '';
+  return VALID_DELIVERY_CHANNELS.has(str) ? (str as AnnouncementDeliveryChannel) : fallback;
+}
+
+function normalizeExpiringWithinDays(raw: unknown, fallback = DEFAULT_EXPIRING_WITHIN_DAYS): number {
+  if (raw === null || raw === undefined || raw === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(1, Math.min(90, Math.round(parsed)));
+}
+
+function includesPush(channel: AnnouncementDeliveryChannel): boolean {
+  return channel === 'fcm' || channel === 'both';
+}
+
 interface InstituteTargetContext {
   instituteId: string;
   planId: string;
   subscriptionStatus: string;
+  expiresAt: string | null;
+  ownerUid: string | null;
+}
+
+interface MatchedInstitute extends InstituteTargetContext {
+  name: string;
 }
 
 function resolveInstituteTargetContext(
@@ -76,14 +125,31 @@ function resolveInstituteTargetContext(
   )
     .trim()
     .toLowerCase();
-  return { instituteId, planId, subscriptionStatus };
+  const expiresAtRaw =
+    sub?.endAt ||
+    sub?.validUntil ||
+    inst.trialEndsAt ||
+    inst.subscriptionEndsAt ||
+    inst.subscriptionExpiresAt ||
+    inst.validUntil ||
+    inst.licenseValidUntil ||
+    null;
+  const expiresAt =
+    typeof expiresAtRaw === 'string' && Number.isFinite(Date.parse(expiresAtRaw))
+      ? new Date(expiresAtRaw).toISOString()
+      : null;
+  const ownerUidRaw = inst.ownerUid || inst.uid || inst.adminUid || inst.createdBy || null;
+  const ownerUid = typeof ownerUidRaw === 'string' && ownerUidRaw.trim() ? ownerUidRaw.trim() : null;
+  return { instituteId, planId, subscriptionStatus, expiresAt, ownerUid };
 }
 
 function matchesTargetContext(
   targetType: AnnouncementTargetType,
   targetInstituteIds: string[],
   targetPlanIds: string[],
-  ctx: InstituteTargetContext
+  ctx: InstituteTargetContext,
+  expiringWithinDays = DEFAULT_EXPIRING_WITHIN_DAYS,
+  nowMs = Date.now()
 ): boolean {
   switch (targetType) {
     case 'all':
@@ -104,9 +170,64 @@ function matchesTargetContext(
         ctx.subscriptionStatus === 'cancelled' ||
         ctx.subscriptionStatus === 'revoked'
       );
+    case 'expiring_soon': {
+      if (ctx.subscriptionStatus !== 'active' && ctx.subscriptionStatus !== 'trial') return false;
+      if (!ctx.expiresAt) return false;
+      const expiresMs = Date.parse(ctx.expiresAt);
+      if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) return false;
+      const daysLeft = Math.ceil((expiresMs - nowMs) / (24 * 60 * 60 * 1000));
+      return daysLeft <= expiringWithinDays;
+    }
     default:
       return false;
   }
+}
+
+function normalizeAnnouncement(r: Record<string, unknown>, nowMs = Date.now()): SystemAnnouncement {
+  const endsAt = typeof r.endsAt === 'string' ? r.endsAt : null;
+  const rawStatus = (typeof r.status === 'string' ? r.status : 'draft') as AnnouncementStatus;
+  const isExpired =
+    endsAt &&
+    Number.isFinite(Date.parse(endsAt)) &&
+    Date.parse(endsAt) <= nowMs &&
+    (rawStatus === 'published' || rawStatus === 'scheduled');
+
+  return {
+    id: String(r.id || r._id || ''),
+    title: String(r.title || ''),
+    message: String(r.message || ''),
+    type: (VALID_TYPES.has(String(r.type)) ? r.type : 'announcement') as AnnouncementType,
+    priority: (VALID_PRIORITIES.has(String(r.priority)) ? r.priority : 'normal') as AnnouncementPriority,
+    targetType: normalizeTargetType(r.targetType),
+    targetInstituteIds: Array.isArray(r.targetInstituteIds)
+      ? r.targetInstituteIds.map(String)
+      : [],
+    targetPlanIds: Array.isArray(r.targetPlanIds) ? r.targetPlanIds.map(String) : [],
+    status: isExpired ? 'expired' : rawStatus,
+    isActive: r.isActive !== false,
+    dismissible: r.dismissible !== false,
+    startsAt: typeof r.startsAt === 'string' ? r.startsAt : null,
+    endsAt,
+    deliveryChannel: normalizeDeliveryChannel(r.deliveryChannel, 'in_app'),
+    expiringWithinDays: normalizeExpiringWithinDays(r.expiringWithinDays),
+    createdBy: String(r.createdBy || ''),
+    createdAt: String(r.createdAt || ''),
+    updatedAt: String(r.updatedAt || ''),
+    publishedAt: typeof r.publishedAt === 'string' ? r.publishedAt : null,
+    pushStatus: (
+      ['not_requested', 'pending', 'sending', 'sent', 'partial', 'failed', 'skipped'].includes(
+        String(r.pushStatus)
+      )
+        ? r.pushStatus
+        : 'not_requested'
+    ) as AnnouncementPushStatus,
+    pushSentAt: typeof r.pushSentAt === 'string' ? r.pushSentAt : null,
+    pushRecipients: Number(r.pushRecipients) || 0,
+    pushDeviceCount: Number(r.pushDeviceCount) || 0,
+    pushDelivered: Number(r.pushDelivered) || 0,
+    pushFailed: Number(r.pushFailed) || 0,
+    lastPushError: typeof r.lastPushError === 'string' ? r.lastPushError : null,
+  };
 }
 
 export async function listAnnouncements(
@@ -115,37 +236,86 @@ export async function listAnnouncements(
 ): Promise<SystemAnnouncement[]> {
   const rows = await firestore.runQuery('system_announcements', [], limit).catch(() => []);
   const nowMs = Date.now();
-  return rows.map((r) => {
-    const endsAt = typeof r.endsAt === 'string' ? r.endsAt : null;
-    const rawStatus = (typeof r.status === 'string' ? r.status : 'draft') as AnnouncementStatus;
-    const isExpired =
-      endsAt &&
-      Number.isFinite(Date.parse(endsAt)) &&
-      Date.parse(endsAt) <= nowMs &&
-      (rawStatus === 'published' || rawStatus === 'scheduled');
-    return {
-      id: String(r.id || r._id || ''),
-      title: String(r.title || ''),
-      message: String(r.message || ''),
-      type: (VALID_TYPES.has(String(r.type)) ? r.type : 'announcement') as AnnouncementType,
-      priority: (VALID_PRIORITIES.has(String(r.priority)) ? r.priority : 'normal') as AnnouncementPriority,
-      targetType: normalizeTargetType(r.targetType),
-      targetInstituteIds: Array.isArray(r.targetInstituteIds)
-        ? r.targetInstituteIds.map(String)
-        : [],
-      targetPlanIds: Array.isArray(r.targetPlanIds) ? r.targetPlanIds.map(String) : [],
-      status: isExpired ? 'expired' : rawStatus,
-      isActive: r.isActive !== false,
-      dismissible: r.dismissible !== false,
-      startsAt: typeof r.startsAt === 'string' ? r.startsAt : null,
-      endsAt,
-      deliveryChannel: 'in_app',
-      createdBy: String(r.createdBy || ''),
-      createdAt: String(r.createdAt || ''),
-      updatedAt: String(r.updatedAt || ''),
-      publishedAt: typeof r.publishedAt === 'string' ? r.publishedAt : null,
-    };
-  });
+  return rows.map((r) => normalizeAnnouncement(r, nowMs));
+}
+
+async function resolveSubscriptionForInstitute(
+  firestore: FirestoreClient,
+  instituteId: string,
+  inst: Record<string, unknown> | null
+): Promise<Record<string, unknown> | null> {
+  const activeSubId = inst?.activeSubscriptionId ? String(inst.activeSubscriptionId) : '';
+  if (activeSubId) {
+    const sub = await firestore
+      .getDocument<Record<string, unknown>>(`subscriptions/${activeSubId}`)
+      .catch(() => null);
+    if (sub) return sub;
+  }
+  const subs = await firestore
+    .runQuery('subscriptions', [{ field: 'instituteId', op: 'EQUAL', value: instituteId }], 5)
+    .catch(() => []);
+  return subs[0] || null;
+}
+
+async function resolveMatchedInstitutes(
+  firestore: FirestoreClient,
+  targetType: AnnouncementTargetType,
+  targetInstituteIds: string[],
+  targetPlanIds: string[],
+  expiringWithinDays: number,
+  preloaded?: {
+    institutes: Record<string, unknown>[];
+    subscriptions: Record<string, unknown>[];
+  }
+): Promise<MatchedInstitute[]> {
+  const nowMs = Date.now();
+
+  if (targetType === 'selected') {
+    const matched: MatchedInstitute[] = [];
+    for (const rawId of targetInstituteIds) {
+      const instituteId = String(rawId || '').trim();
+      if (!instituteId) continue;
+      const inst = await firestore
+        .getDocument<Record<string, unknown>>(`institutes/${instituteId}`)
+        .catch(() => null);
+      if (!inst) continue;
+      const sub = await resolveSubscriptionForInstitute(firestore, instituteId, inst);
+      const ctx = resolveInstituteTargetContext({ ...inst, instituteId }, sub);
+      if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx, expiringWithinDays, nowMs)) {
+        matched.push({ ...ctx, name: String(inst.name || instituteId) });
+      }
+    }
+    return matched;
+  }
+
+  const [institutes, subscriptions] = preloaded
+    ? [preloaded.institutes, preloaded.subscriptions]
+    : await Promise.all([
+        firestore.runQuery('institutes', [], 1000).catch(() => []),
+        firestore.runQuery('subscriptions', [], 1000).catch(() => []),
+      ]);
+
+  const subById = new Map<string, Record<string, unknown>>();
+  const subByInst = new Map<string, Record<string, unknown>>();
+  for (const s of subscriptions) {
+    const sid = String(s.id || s._id || '');
+    if (sid) subById.set(sid, s);
+    const iid = String(s.instituteId || '');
+    if (iid && !subByInst.has(iid)) subByInst.set(iid, s);
+  }
+
+  const matched: MatchedInstitute[] = [];
+  for (const inst of institutes) {
+    const iid = String(inst.instituteId || inst._id || inst.id || '').trim();
+    if (!iid) continue;
+    const activeSubId = inst.activeSubscriptionId ? String(inst.activeSubscriptionId) : '';
+    const sub = (activeSubId ? subById.get(activeSubId) : null) || subByInst.get(iid) || null;
+    const ctx = resolveInstituteTargetContext(inst, sub);
+    if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx, expiringWithinDays, nowMs)) {
+      matched.push({ ...ctx, name: String(inst.name || iid) });
+    }
+  }
+  return matched;
 }
 
 export async function listActiveAnnouncementsForInstitute(
@@ -159,6 +329,8 @@ export async function listActiveAnnouncementsForInstitute(
     instituteId: instituteId || '',
     planId: 'free',
     subscriptionStatus: 'unsubscribed',
+    expiresAt: null,
+    ownerUid: null,
   };
 
   const needsSubscriptionContext = all.some(
@@ -166,30 +338,15 @@ export async function listActiveAnnouncementsForInstitute(
       a.targetType === 'plan' ||
       a.targetType === 'trial' ||
       a.targetType === 'active' ||
-      a.targetType === 'expired_or_revoked'
+      a.targetType === 'expired_or_revoked' ||
+      a.targetType === 'expiring_soon'
   );
 
   if (instituteId && needsSubscriptionContext) {
     const inst = await firestore
       .getDocument<Record<string, unknown>>(`institutes/${instituteId}`)
       .catch(() => null);
-    let sub: Record<string, unknown> | null = null;
-    const activeSubId = inst?.activeSubscriptionId ? String(inst.activeSubscriptionId) : '';
-    if (activeSubId) {
-      sub = await firestore
-        .getDocument<Record<string, unknown>>(`subscriptions/${activeSubId}`)
-        .catch(() => null);
-    }
-    if (!sub) {
-      const subs = await firestore
-        .runQuery(
-          'subscriptions',
-          [{ field: 'instituteId', op: 'EQUAL', value: instituteId }],
-          5
-        )
-        .catch(() => []);
-      if (subs.length > 0) sub = subs[0];
-    }
+    const sub = await resolveSubscriptionForInstitute(firestore, instituteId, inst);
     targetCtx = resolveInstituteTargetContext(inst || { instituteId }, sub);
   }
 
@@ -198,6 +355,8 @@ export async function listActiveAnnouncementsForInstitute(
     if (a.status === 'cancelled' || a.status === 'expired' || a.status === 'draft') {
       return false;
     }
+    // FCM-only announcements are delivered as Android push, not in the in-app feed.
+    if (a.deliveryChannel === 'fcm') return false;
     if (a.startsAt && Number.isFinite(Date.parse(a.startsAt)) && Date.parse(a.startsAt) > nowMs) {
       return false;
     }
@@ -210,7 +369,9 @@ export async function listActiveAnnouncementsForInstitute(
       a.targetType,
       a.targetInstituteIds,
       a.targetPlanIds,
-      targetCtx
+      targetCtx,
+      a.expiringWithinDays,
+      nowMs
     );
   });
 }
@@ -220,11 +381,16 @@ export async function previewAnnouncementAudience(
   input: Record<string, unknown>
 ): Promise<{
   targetType: AnnouncementTargetType;
+  deliveryChannel: AnnouncementDeliveryChannel;
+  expiringWithinDays: number;
   estimatedCount: number;
   matchedInstituteIds: string[];
+  matchedInstituteNames: string[];
   totalEvaluated: number;
 }> {
   const targetType = normalizeTargetType(input.targetType);
+  const deliveryChannel = normalizeDeliveryChannel(input.deliveryChannel, 'in_app');
+  const expiringWithinDays = normalizeExpiringWithinDays(input.expiringWithinDays);
   const targetInstituteIds = Array.isArray(input.targetInstituteIds)
     ? Array.from(new Set(input.targetInstituteIds.map((x) => String(x).trim()).filter(Boolean)))
     : [];
@@ -237,39 +403,228 @@ export async function previewAnnouncementAudience(
     firestore.runQuery('subscriptions', [], 1000).catch(() => []),
   ]);
 
-  const subById = new Map<string, Record<string, unknown>>();
-  const subByInst = new Map<string, Record<string, unknown>>();
-  for (const s of subscriptions) {
-    const sid = String(s.id || s._id || '');
-    if (sid) subById.set(sid, s);
-    const iid = String(s.instituteId || '');
-    if (iid && !subByInst.has(iid)) subByInst.set(iid, s);
-  }
-
-  const matchedInstituteIds: string[] = [];
-  for (const inst of institutes) {
-    const iid = String(inst.instituteId || inst._id || inst.id || '').trim();
-    if (!iid) continue;
-    const activeSubId = inst.activeSubscriptionId ? String(inst.activeSubscriptionId) : '';
-    const sub = (activeSubId ? subById.get(activeSubId) : null) || subByInst.get(iid) || null;
-    const ctx = resolveInstituteTargetContext(inst, sub);
-    if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx)) {
-      matchedInstituteIds.push(iid);
-    }
-  }
+  const matched = await resolveMatchedInstitutes(
+    firestore,
+    targetType,
+    targetInstituteIds,
+    targetPlanIds,
+    expiringWithinDays,
+    { institutes, subscriptions }
+  );
 
   return {
     targetType,
-    estimatedCount: matchedInstituteIds.length,
-    matchedInstituteIds: matchedInstituteIds.slice(0, 50),
+    deliveryChannel,
+    expiringWithinDays,
+    estimatedCount: matched.length,
+    matchedInstituteIds: matched.slice(0, 50).map((m) => m.instituteId),
+    matchedInstituteNames: matched.slice(0, 50).map((m) => m.name),
     totalEvaluated: institutes.length,
   };
+}
+
+function collectTokens(source: Record<string, unknown> | null, tokens: Set<string>) {
+  if (!source) return;
+  for (const key of ['fcmToken', 'fcm_token', 'deviceToken', 'pushToken', 'token']) {
+    const value = source[key];
+    if (typeof value === 'string' && value.trim()) tokens.add(value.trim());
+  }
+  for (const key of ['fcmTokens', 'deviceTokens', 'pushTokens', 'tokens']) {
+    const value = source[key];
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (typeof item === 'string' && item.trim()) tokens.add(item.trim());
+        else if (item && typeof item === 'object') {
+          const nested = (item as Record<string, unknown>).token || (item as Record<string, unknown>).fcmToken;
+          if (typeof nested === 'string' && nested.trim()) tokens.add(nested.trim());
+        }
+      }
+    }
+  }
+}
+
+async function resolveInstituteFcmTokens(
+  firestore: FirestoreClient,
+  ctx: InstituteTargetContext
+): Promise<string[]> {
+  const tokens = new Set<string>();
+  const [settingsFcm, settingsNotifications, instDoc] = await Promise.all([
+    firestore
+      .getDocument<Record<string, unknown>>(`institutes/${ctx.instituteId}/settings/fcm`)
+      .catch(() => null),
+    firestore
+      .getDocument<Record<string, unknown>>(`institutes/${ctx.instituteId}/settings/notifications`)
+      .catch(() => null),
+    firestore
+      .getDocument<Record<string, unknown>>(`institutes/${ctx.instituteId}`)
+      .catch(() => null),
+  ]);
+
+  collectTokens(settingsFcm, tokens);
+  collectTokens(settingsNotifications, tokens);
+  collectTokens(instDoc, tokens);
+
+  const ownerUid =
+    ctx.ownerUid ||
+    (instDoc && typeof instDoc.ownerUid === 'string' ? instDoc.ownerUid : null);
+  if (ownerUid) {
+    const userDoc = await firestore
+      .getDocument<Record<string, unknown>>(`users/${ownerUid}`)
+      .catch(() => null);
+    collectTokens(userDoc, tokens);
+  }
+
+  return Array.from(tokens);
+}
+
+export interface AnnouncementPushResult {
+  pushStatus: AnnouncementPushStatus;
+  pushSentAt: string | null;
+  pushRecipients: number;
+  pushDeviceCount: number;
+  pushDelivered: number;
+  pushFailed: number;
+  lastPushError: string | null;
+}
+
+export interface AnnouncementPushDeps {
+  send?: (env: Env, payload: FcmNotificationPayload) => Promise<boolean>;
+}
+
+async function dispatchAnnouncementPush(
+  env: Env,
+  firestore: FirestoreClient,
+  announcement: SystemAnnouncement,
+  deps: AnnouncementPushDeps = {}
+): Promise<SystemAnnouncement> {
+  const startedAt = nowIso();
+  await firestore
+    .setDocument(`system_announcements/${announcement.id}`, {
+      pushStatus: 'sending',
+      lastPushAttemptAt: startedAt,
+      updatedAt: announcement.updatedAt || startedAt,
+    })
+    .catch(() => undefined);
+
+  const matched = await resolveMatchedInstitutes(
+    firestore,
+    announcement.targetType,
+    announcement.targetInstituteIds,
+    announcement.targetPlanIds,
+    announcement.expiringWithinDays
+  );
+
+  const recipientBatch = matched.slice(0, MAX_PUSH_RECIPIENTS);
+  const tokenGroups = await Promise.all(
+    recipientBatch.map(async (ctx) => resolveInstituteFcmTokens(firestore, ctx))
+  );
+  const tokens = Array.from(new Set(tokenGroups.flat()));
+
+  let result: AnnouncementPushResult;
+  if (matched.length === 0) {
+    result = {
+      pushStatus: 'skipped',
+      pushSentAt: null,
+      pushRecipients: 0,
+      pushDeviceCount: 0,
+      pushDelivered: 0,
+      pushFailed: 0,
+      lastPushError: 'No institutes matched this audience.',
+    };
+  } else if (tokens.length === 0) {
+    result = {
+      pushStatus: 'skipped',
+      pushSentAt: null,
+      pushRecipients: matched.length,
+      pushDeviceCount: 0,
+      pushDelivered: 0,
+      pushFailed: 0,
+      lastPushError: 'No FCM device tokens registered for the matched institutes.',
+    };
+  } else {
+    const payload = {
+      title: announcement.title,
+      body: announcement.message,
+      channelId: 'subscription_alerts',
+      priority: announcement.priority === 'high' ? ('high' as const) : ('normal' as const),
+      clickAction: 'FLUTTER_NOTIFICATION_CLICK',
+      data: {
+        type: 'announcement',
+        announcementId: announcement.id,
+        announcementType: announcement.type,
+        priority: announcement.priority,
+        targetType: announcement.targetType,
+        deliveryChannel: announcement.deliveryChannel,
+        startsAt: announcement.startsAt || '',
+        endsAt: announcement.endsAt || '',
+      },
+    };
+
+    let sent = 0;
+    let failed = 0;
+    if (deps.send) {
+      for (const token of tokens) {
+        const ok = await deps.send(env, { ...payload, token }).catch(() => false);
+        if (ok) sent++;
+        else failed++;
+      }
+    } else {
+      const batch = await sendFcmNotifications(env, tokens, payload);
+      sent = batch.sent;
+      failed = batch.failed;
+    }
+
+    result = {
+      pushStatus: sent > 0 ? (failed > 0 ? 'partial' : 'sent') : 'failed',
+      pushSentAt: sent > 0 ? nowIso() : null,
+      pushRecipients: matched.length,
+      pushDeviceCount: tokens.length,
+      pushDelivered: sent,
+      pushFailed: failed,
+      lastPushError:
+        failed > 0
+          ? `${failed} of ${tokens.length} device push deliveries failed.`
+          : null,
+    };
+  }
+
+  await firestore
+    .setDocument(`system_announcements/${announcement.id}`, {
+      ...result,
+      updatedAt: announcement.updatedAt || startedAt,
+    })
+    .catch(() => undefined);
+
+  await firestore
+    .setDocument(`subscription_audit_logs/log_${Date.now()}_annpush`, {
+      action:
+        result.pushStatus === 'sent' || result.pushStatus === 'partial'
+          ? 'ANNOUNCEMENT_PUSH_SENT'
+          : 'ANNOUNCEMENT_PUSH_FAILED',
+      targetId: announcement.id,
+      performedBy: announcement.createdBy || 'system',
+      oldValue: announcement.pushStatus,
+      newValue: result.pushStatus,
+      reason: `${announcement.title} (${result.pushDelivered}/${result.pushDeviceCount} devices)`,
+      timestamp: nowIso(),
+    })
+    .catch(() => undefined);
+
+  return { ...announcement, ...result };
+}
+
+function isDue(startsAt: string | null, nowMs = Date.now()): boolean {
+  if (!startsAt) return true;
+  const parsed = Date.parse(startsAt);
+  return !Number.isFinite(parsed) || parsed <= nowMs;
 }
 
 export async function saveAnnouncement(
   firestore: FirestoreClient,
   input: Record<string, unknown>,
-  adminUid: string
+  adminUid: string,
+  env?: Env | null,
+  deps: AnnouncementPushDeps = {}
 ): Promise<SystemAnnouncement> {
   const rawTitle = typeof input.title === 'string' ? sanitizeText(input.title) : '';
   const rawMessage = typeof input.message === 'string' ? sanitizeText(input.message) : '';
@@ -288,7 +643,7 @@ export async function saveAnnouncement(
   if (!VALID_PRIORITIES.has(priority)) {
     throw new AppError('Invalid announcement priority', 400, 'INVALID_INPUT');
   }
-  const status = (typeof input.status === 'string' ? input.status.trim() : 'draft') as AnnouncementStatus;
+  let status = (typeof input.status === 'string' ? input.status.trim() : 'draft') as AnnouncementStatus;
   if (!VALID_STATUSES.has(status)) {
     throw new AppError('Invalid announcement status', 400, 'INVALID_INPUT');
   }
@@ -325,6 +680,9 @@ export async function saveAnnouncement(
   if (startsAt && endsAt && Date.parse(endsAt) <= Date.parse(startsAt)) {
     throw new AppError('endsAt must be after startsAt', 400, 'INVALID_DATE_RANGE');
   }
+  if (status === 'scheduled' && !startsAt) {
+    throw new AppError('startsAt is required for scheduled announcements', 400, 'INVALID_DATE_RANGE');
+  }
 
   const id =
     typeof input.id === 'string' && input.id.trim().length > 0
@@ -337,7 +695,59 @@ export async function saveAnnouncement(
 
   const isActive = input.isActive !== false;
   const dismissible = input.dismissible !== false;
+  const deliveryChannel = normalizeDeliveryChannel(
+    input.deliveryChannel,
+    existing?.deliveryChannel || 'in_app'
+  );
+  const expiringWithinDays = normalizeExpiringWithinDays(
+    input.expiringWithinDays,
+    existing?.expiringWithinDays || DEFAULT_EXPIRING_WITHIN_DAYS
+  );
+  const resendPush = input.resendPush === true;
   const now = nowIso();
+  const nowMs = Date.parse(now);
+
+  // A scheduled announcement whose window has already opened is published now.
+  if (status === 'scheduled' && isDue(startsAt, nowMs)) {
+    status = 'published';
+  }
+
+  const pushRequested = includesPush(deliveryChannel);
+  const publishable = status === 'published' && isActive;
+  const pushable = (status === 'published' || status === 'scheduled') && isActive;
+  const pushDue = publishable && isDue(startsAt, nowMs);
+  let pushStatus: AnnouncementPushStatus = existing?.pushStatus || 'not_requested';
+  let pushSentAt = existing?.pushSentAt || null;
+  let pushRecipients = existing?.pushRecipients || 0;
+  let pushDeviceCount = existing?.pushDeviceCount || 0;
+  let pushDelivered = existing?.pushDelivered || 0;
+  let pushFailed = existing?.pushFailed || 0;
+  let lastPushError = existing?.lastPushError || null;
+
+  if (resendPush) {
+    pushStatus = 'pending';
+    pushSentAt = null;
+    pushRecipients = 0;
+    pushDeviceCount = 0;
+    pushDelivered = 0;
+    pushFailed = 0;
+    lastPushError = null;
+  } else if (!pushRequested || !pushable) {
+    pushStatus = 'not_requested';
+    pushSentAt = null;
+    pushRecipients = 0;
+    pushDeviceCount = 0;
+    pushDelivered = 0;
+    pushFailed = 0;
+    lastPushError = null;
+  } else if (pushDue) {
+    if (existing?.pushStatus !== 'sent' && existing?.pushStatus !== 'partial') {
+      pushStatus = 'pending';
+    }
+  } else {
+    pushStatus = 'pending';
+  }
+
   const record: SystemAnnouncement = {
     id,
     title: rawTitle,
@@ -352,7 +762,8 @@ export async function saveAnnouncement(
     dismissible,
     startsAt,
     endsAt,
-    deliveryChannel: 'in_app',
+    deliveryChannel,
+    expiringWithinDays,
     createdBy: existing?.createdBy || adminUid,
     createdAt: existing?.createdAt || now,
     updatedAt: now,
@@ -360,6 +771,13 @@ export async function saveAnnouncement(
       status === 'published'
         ? existing?.publishedAt || now
         : existing?.publishedAt || null,
+    pushStatus,
+    pushSentAt,
+    pushRecipients,
+    pushDeviceCount,
+    pushDelivered,
+    pushFailed,
+    lastPushError,
   };
 
   await firestore.setDocument(`system_announcements/${id}`, record as unknown as Record<string, unknown>);
@@ -380,7 +798,94 @@ export async function saveAnnouncement(
     timestamp: now,
   });
 
+  if (env && pushRequested && pushDue && record.pushStatus === 'pending') {
+    try {
+      return await dispatchAnnouncementPush(env, firestore, record, deps);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const failure = {
+        pushStatus: 'failed' as AnnouncementPushStatus,
+        lastPushError: message,
+      };
+      await firestore
+        .setDocument(`system_announcements/${id}`, failure)
+        .catch(() => undefined);
+      return { ...record, ...failure };
+    }
+  }
+
   return record;
+}
+
+/**
+ * Cron-safe processor for scheduled announcements. Publishes announcements
+ * whose start window has opened and sends any pending FCM push delivery once.
+ */
+export async function processDueAnnouncements(
+  env: Env,
+  firestore: FirestoreClient,
+  deps: AnnouncementPushDeps = {}
+): Promise<{ processed: number; published: number; pushed: number; failed: number; expired: number }> {
+  const announcements = await listAnnouncements(firestore, 1000);
+  const nowMs = Date.now();
+  let processed = 0;
+  let published = 0;
+  let pushed = 0;
+  let failed = 0;
+  let expired = 0;
+
+  for (const ann of announcements) {
+    processed++;
+    if (ann.status === 'draft' || ann.status === 'cancelled' || ann.status === 'expired') continue;
+
+    if (ann.endsAt && Number.isFinite(Date.parse(ann.endsAt)) && Date.parse(ann.endsAt) <= nowMs) {
+      await firestore
+        .setDocument(`system_announcements/${ann.id}`, {
+          status: 'expired',
+          updatedAt: nowIso(),
+        })
+        .catch(() => undefined);
+      expired++;
+      continue;
+    }
+
+    if (!isDue(ann.startsAt, nowMs)) continue;
+
+    let current = ann;
+    if (current.status === 'scheduled') {
+      current = {
+        ...current,
+        status: 'published',
+        publishedAt: current.publishedAt || nowIso(),
+        updatedAt: nowIso(),
+      };
+      await firestore
+        .setDocument(`system_announcements/${current.id}`, {
+          status: 'published',
+          publishedAt: current.publishedAt,
+          updatedAt: current.updatedAt,
+        })
+        .catch(() => undefined);
+      published++;
+    }
+
+    const shouldPush =
+      current.isActive &&
+      includesPush(current.deliveryChannel) &&
+      (current.pushStatus === 'pending' || current.pushStatus === 'sending');
+    if (shouldPush) {
+      try {
+        const result = await dispatchAnnouncementPush(env, firestore, current, deps);
+        if (result.pushStatus === 'sent' || result.pushStatus === 'partial') pushed++;
+        else failed++;
+      } catch (err) {
+        console.error('Announcement push processing failed:', err);
+        failed++;
+      }
+    }
+  }
+
+  return { processed, published, pushed, failed, expired };
 }
 
 export async function deleteAnnouncement(

@@ -21,6 +21,7 @@ const DEFAULT_LIMITS: Record<string, RateLimitConfig> = {
   subscription: { maxRequests: 60, windowMs: 60 * 1000, keyPrefix: 'rl:sub:' },  // 60/min for subscription
   admin: { maxRequests: 30, windowMs: 60 * 1000, keyPrefix: 'rl:admin:' },       // 30/min for admin
   auth: { maxRequests: 10, windowMs: 60 * 1000, keyPrefix: 'rl:auth:' },         // 10/min for auth endpoints
+  otp: { maxRequests: 5, windowMs: 15 * 60 * 1000, keyPrefix: 'rl:otp:' },       // 5 per 15 min for OTP endpoints
 };
 
 let memoryStore = new Map<string, RateLimitInfo>();

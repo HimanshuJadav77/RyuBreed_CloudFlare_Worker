@@ -15,7 +15,11 @@
     "ADMIN_BOOTSTRAP_UID": "ryubreed_admin_master",
     "ADMIN_DASHBOARD_URL": "http://localhost:3000",
     "ALLOWED_ORIGINS": "https://ryubreedacedemia.web.app,https://ryubreedacedemia.firebaseapp.com,https://academia.ryubreed.com,https://admin.ryubreed.com,http://localhost:3000",
-    "ENABLE_PAYMENT_ACTIVATION": "false"
+    "ENABLE_PAYMENT_ACTIVATION": "false",
+    "SMTP_HOST": "smtp.gmail.com",
+    "SMTP_PORT": "587",
+    "SMTP_USE_TLS": "true",
+    "SMTP_FROM": "RyuBreed Academia <ryubreed@gmail.com>"
   }
 }
 

@@ -23,6 +23,14 @@ export interface Env {
   LICENSE_SIGNING_PRIVATE_KEY?: string;
   LICENSE_SIGNING_KEY_ID?: string;
   DEFAULT_BACKUP_RESTORE_DAILY_LIMIT?: number | string;
+
+  SMTP_HOST?: string;
+  SMTP_PORT?: number | string;
+  SMTP_USER?: string;
+  SMTP_PASS?: string;
+  SMTP_FROM?: string;
+  SMTP_USE_TLS?: boolean | string;
+  OTP_HMAC_SECRET?: string;
 }
 
 export type AccessMode = 'full' | 'read_only' | 'locked';

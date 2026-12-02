@@ -37,3 +37,12 @@ DEFAULT_BACKUP_RESTORE_DAILY_LIMIT="3"
 RAZORPAY_KEY_ID=""
 RAZORPAY_KEY_SECRET=""
 RAZORPAY_WEBHOOK_SECRET=""
+
+# Free SMTP & OTP Configuration (Gmail App Password required for smtp.gmail.com)
+SMTP_HOST="smtp.gmail.com"
+SMTP_PORT="587"
+SMTP_USE_TLS="true"
+SMTP_USER="ryubreed@gmail.com"
+SMTP_PASS="replace-with-16-char-google-app-password"
+SMTP_FROM="RyuBreed Academia <ryubreed@gmail.com>"
+OTP_HMAC_SECRET="replace-with-random-32-char-secret"

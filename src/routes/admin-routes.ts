@@ -865,7 +865,7 @@ export async function handleAdminSaveAnnouncement(
 ): Promise<Response> {
   const admin = await authenticateAdmin(request, env, firestore);
   const body = await parseJsonBody(request);
-  const announcement = await saveAnnouncement(firestore, body, admin.uid);
+  const announcement = await saveAnnouncement(firestore, body, admin.uid, env);
   return jsonResponse({ success: true, announcement, message: 'Announcement saved.' }, 200, origin);
 }
 

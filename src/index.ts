@@ -8,6 +8,7 @@ import {
   listAnnouncements,
   listActiveAnnouncementsForInstitute,
   previewAnnouncementAudience,
+  processDueAnnouncements,
   saveAnnouncement,
 } from './subscription/announcements';
 import {
@@ -40,6 +41,26 @@ import { AdminService } from './admin/admin-service';
 import { AnalyticsService } from './admin/analytics-service';
 import { handleCors, resolveCorsOrigin, errorResponse } from './utils/response';
 import { handleHealth, handlePlans, handleFeatures, handlePublicAppConfig } from './routes/public-routes';
+import {
+  handleSendOtp,
+  handleVerifyOtp,
+  handleLoginNotify,
+} from './routes/auth-routes';
+import {
+  EmailService,
+  buildOtpEmailTemplate,
+  buildLoginNotificationTemplate,
+  sanitizeHeaderValue,
+  dotStuffSmtpBody,
+} from './services/email-service';
+import {
+  OtpService,
+  OTP_EXPIRY_MS,
+  OTP_RATE_LIMIT_WINDOW_MS,
+  OTP_MAX_ATTEMPTS,
+  generateNumericOtp,
+  hashOtp,
+} from './auth/otp-service';
 import {
   handleSubscriptionStatus,
   handleStartTrial,
@@ -146,7 +167,11 @@ export default {
 
     // 4. Category-specific rate limiting
     let rateLimitResult: { allowed: boolean; headers: Record<string, string>; retryAfter?: number };
-    if (path.startsWith('/admin/')) {
+    if (path.startsWith('/auth/otp/')) {
+      rateLimitResult = await createRateLimiter(env, 'otp')(request, rateLimitKeys.byIp);
+    } else if (path.startsWith('/auth/')) {
+      rateLimitResult = await createRateLimiter(env, 'auth')(request, rateLimitKeys.byIp);
+    } else if (path.startsWith('/admin/')) {
       rateLimitResult = await createRateLimiter(env, 'admin')(request, rateLimitKeys.byUserId);
     } else if (path === '/subscription/webhook') {
       rateLimitResult = await createRateLimiter(env, 'subscription')(request, rateLimitKeys.byIp);
@@ -198,6 +223,17 @@ export default {
       }
       if (path === '/app/config' && method === 'GET') {
         return await handlePublicAppConfig(request, firestore, allowOrigin);
+      }
+
+      // Auth OTP & Login Notification routes
+      if (path === '/auth/otp/send' && method === 'POST') {
+        return await handleSendOtp(request, env, firestore, allowOrigin);
+      }
+      if (path === '/auth/otp/verify' && method === 'POST') {
+        return await handleVerifyOtp(request, env, firestore, allowOrigin);
+      }
+      if (path === '/auth/login-notify' && method === 'POST') {
+        return await handleLoginNotify(request, env, firestore, allowOrigin);
       }
 
       // Subscription authenticated routes
@@ -412,6 +448,18 @@ export default {
           console.error('[Cron Trigger Error] Failed hourly processing:', err);
         })
     );
+
+    ctx.waitUntil(
+      processDueAnnouncements(env, firestore)
+        .then((result) => {
+          console.log(
+            `[Cron Trigger] Announcements complete. Processed: ${result.processed}, Published: ${result.published}, Pushed: ${result.pushed}, Failed: ${result.failed}, Expired: ${result.expired}`
+          );
+        })
+        .catch((err) => {
+          console.error('[Cron Trigger Error] Failed announcement processing:', err);
+        })
+    );
   },
 };
 
@@ -439,6 +487,7 @@ export {
   listAnnouncements,
   listActiveAnnouncementsForInstitute,
   previewAnnouncementAudience,
+  processDueAnnouncements,
   saveAnnouncement,
   deleteAnnouncement,
   normalizePlanDef,
@@ -453,4 +502,15 @@ export {
   hexToBytes,
   verifySignatureConstantTime,
   rateLimitKeys,
+  EmailService,
+  buildOtpEmailTemplate,
+  buildLoginNotificationTemplate,
+  sanitizeHeaderValue,
+  dotStuffSmtpBody,
+  OtpService,
+  OTP_EXPIRY_MS,
+  OTP_RATE_LIMIT_WINDOW_MS,
+  OTP_MAX_ATTEMPTS,
+  generateNumericOtp,
+  hashOtp,
 };

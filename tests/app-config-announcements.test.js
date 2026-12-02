@@ -1,4 +1,4 @@
-import test from 'node:test';
+﻿import test from 'node:test';
 import assert from 'node:assert/strict';
 import worker, {
   CANONICAL_FEATURES,
@@ -9,6 +9,7 @@ import worker, {
   listAnnouncements,
   listActiveAnnouncementsForInstitute,
   previewAnnouncementAudience,
+  processDueAnnouncements,
   saveAnnouncement,
   deleteAnnouncement,
 } from '../worker.js';
@@ -295,3 +296,163 @@ test('Dynamic Notifications: plan/trial/active/expired targeting, audience previ
   const audits = await fs.runQuery('subscription_audit_logs');
   assert.equal(audits.some((a) => a.action === 'ANNOUNCEMENT_DELETED'), true);
 });
+
+test('Push notifications: expiring_soon audience, real FCM dispatch, and scheduled cron delivery', async () => {
+  const soon = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString();
+  const later = new Date(Date.now() + 20 * 24 * 60 * 60 * 1000).toISOString();
+  const fs = createMockFs({
+    'institutes/inst_soon': {
+      instituteId: 'inst_soon',
+      name: 'Soon Institute',
+      planTier: 'core99',
+      subscriptionStatus: 'active',
+      activeSubscriptionId: 'sub_soon',
+      ownerUid: 'owner_soon',
+    },
+    'subscriptions/sub_soon': {
+      instituteId: 'inst_soon',
+      planId: 'core99',
+      status: 'active',
+      endAt: soon,
+    },
+    'institutes/inst_later': {
+      instituteId: 'inst_later',
+      name: 'Later Institute',
+      planTier: 'smart199',
+      subscriptionStatus: 'active',
+      activeSubscriptionId: 'sub_later',
+    },
+    'subscriptions/sub_later': {
+      instituteId: 'inst_later',
+      planId: 'smart199',
+      status: 'active',
+      endAt: later,
+    },
+    'institutes/inst_trial_soon': {
+      instituteId: 'inst_trial_soon',
+      name: 'Trial Soon Institute',
+      planTier: 'smart199',
+      subscriptionStatus: 'trial',
+      trialEndsAt: soon,
+    },
+    'institutes/inst_soon/settings/fcm': { fcmToken: 'token_soon' },
+    'users/owner_soon': { fcmToken: 'token_owner' },
+  });
+
+  const preview = await previewAnnouncementAudience(fs, {
+    targetType: 'expiring_soon',
+    expiringWithinDays: 7,
+    deliveryChannel: 'both',
+  });
+  assert.equal(preview.estimatedCount, 2);
+  assert.deepEqual(preview.matchedInstituteIds.sort(), ['inst_soon', 'inst_trial_soon']);
+  assert.equal(preview.deliveryChannel, 'both');
+
+  const expiringAnnouncement = await saveAnnouncement(
+    fs,
+    {
+      title: 'Renewal Reminder',
+      message: 'Your plan expires soon.',
+      status: 'published',
+      targetType: 'expiring_soon',
+      expiringWithinDays: 7,
+      deliveryChannel: 'in_app',
+    },
+    'admin_1'
+  );
+  assert.equal(expiringAnnouncement.pushStatus, 'not_requested');
+
+  const soonList = await listActiveAnnouncementsForInstitute(fs, 'inst_soon');
+  assert.equal(soonList.length, 1);
+  const laterList = await listActiveAnnouncementsForInstitute(fs, 'inst_later');
+  assert.equal(laterList.length, 0);
+
+  const sentPayloads = [];
+  const send = async (_env, payload) => {
+    sentPayloads.push(payload);
+    return true;
+  };
+  const mockEnv = { FIREBASE_PROJECT_ID: 'test-project-id' };
+
+  const pushed = await saveAnnouncement(
+    fs,
+    {
+      title: 'Push Notice',
+      message: 'Real Android push body',
+      status: 'published',
+      targetType: 'selected',
+      targetInstituteIds: ['inst_soon'],
+      deliveryChannel: 'both',
+    },
+    'admin_1',
+    mockEnv,
+    { send }
+  );
+
+  assert.equal(pushed.pushStatus, 'sent');
+  assert.equal(pushed.pushRecipients, 1);
+  assert.equal(pushed.pushDeviceCount, 2);
+  assert.equal(pushed.pushDelivered, 2);
+  assert.equal(sentPayloads.length, 2);
+  assert.equal(sentPayloads[0].channelId, 'subscription_alerts');
+  assert.equal(sentPayloads[0].data.announcementId, pushed.id);
+
+  const auditRows = await fs.runQuery('subscription_audit_logs');
+  assert.equal(auditRows.some((a) => a.action === 'ANNOUNCEMENT_PUSH_SENT'), true);
+
+  sentPayloads.length = 0;
+  const fcmOnly = await saveAnnouncement(
+    fs,
+    {
+      title: 'Push Only Notice',
+      message: 'This must not appear in the in-app feed.',
+      status: 'published',
+      targetType: 'selected',
+      targetInstituteIds: ['inst_soon'],
+      deliveryChannel: 'fcm',
+    },
+    'admin_1',
+    mockEnv,
+    { send }
+  );
+  assert.equal(fcmOnly.pushStatus, 'sent');
+  const inAppFeed = await listActiveAnnouncementsForInstitute(fs, 'inst_soon');
+  assert.equal(inAppFeed.some((a) => a.id === fcmOnly.id), false);
+
+  const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  sentPayloads.length = 0;
+  sentPayloads.length = 0;
+  const scheduled = await saveAnnouncement(
+    fs,
+    {
+      title: 'Scheduled Push',
+      message: 'Delivered by the hourly worker',
+      status: 'scheduled',
+      targetType: 'selected',
+      targetInstituteIds: ['inst_soon'],
+      deliveryChannel: 'fcm',
+      startsAt: future,
+    },
+    'admin_1',
+    mockEnv,
+    { send }
+  );
+  assert.equal(scheduled.pushStatus, 'pending');
+  assert.equal(sentPayloads.length, 0);
+
+  const noop = await processDueAnnouncements(mockEnv, fs, { send });
+  assert.equal(noop.pushed, 0);
+
+  const scheduledPath = `system_announcements/${scheduled.id}`;
+  fs.docs.set(scheduledPath, {
+    ...fs.docs.get(scheduledPath),
+    startsAt: new Date(Date.now() - 60 * 1000).toISOString(),
+  });
+
+  const cron = await processDueAnnouncements(mockEnv, fs, { send });
+  assert.equal(cron.published, 1);
+  assert.equal(cron.pushed, 1);
+  assert.equal(sentPayloads.length, 2);
+  assert.equal(fs.docs.get(scheduledPath).pushStatus, 'sent');
+});
+

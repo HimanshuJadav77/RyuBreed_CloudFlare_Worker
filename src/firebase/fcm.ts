@@ -6,37 +6,61 @@ export interface FcmNotificationPayload {
   title: string;
   body: string;
   data?: Record<string, string>;
+  /** Android notification channel. Defaults to the subscription alert channel. */
+  channelId?: string;
+  imageUrl?: string;
+  sound?: string;
+  clickAction?: string;
+  priority?: 'high' | 'normal';
+}
+
+export interface FcmSendResult {
+  token: string;
+  success: boolean;
+  error?: string;
+}
+
+function buildFcmMessage(payload: FcmNotificationPayload) {
+  return {
+    message: {
+      token: payload.token,
+      notification: {
+        title: payload.title,
+        body: payload.body,
+        ...(payload.imageUrl ? { image: payload.imageUrl } : {}),
+      },
+      data: payload.data || {},
+      android: {
+        priority: payload.priority || 'high',
+        notification: {
+          channel_id: payload.channelId || 'subscription_alerts',
+          sound: payload.sound || 'default',
+          ...(payload.clickAction ? { click_action: payload.clickAction } : {}),
+        },
+      },
+    },
+  };
 }
 
 export async function sendFcmNotification(
   env: Env,
   payload: FcmNotificationPayload
 ): Promise<boolean> {
+  const result = await sendFcmNotificationDetailed(env, payload);
+  return result.success;
+}
+
+export async function sendFcmNotificationDetailed(
+  env: Env,
+  payload: FcmNotificationPayload
+): Promise<FcmSendResult> {
   if (!payload.token || payload.token.trim().length === 0) {
-    return false;
+    return { token: payload.token || '', success: false, error: 'EMPTY_TOKEN' };
   }
 
   try {
     const accessToken = await getGoogleOAuthToken(env);
     const url = `https://fcm.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/messages:send`;
-
-    const message = {
-      message: {
-        token: payload.token,
-        notification: {
-          title: payload.title,
-          body: payload.body,
-        },
-        data: payload.data || {},
-        android: {
-          priority: 'high',
-          notification: {
-            channel_id: 'subscription_alerts',
-            sound: 'default',
-          },
-        },
-      },
-    };
 
     const res = await fetch(url, {
       method: 'POST',
@@ -44,19 +68,49 @@ export async function sendFcmNotification(
         Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify(message),
+      body: JSON.stringify(buildFcmMessage(payload)),
     });
 
     if (!res.ok) {
       const err = await res.text();
       console.warn(`FCM send warning (${res.status}):`, err);
-      return false;
+      return { token: payload.token, success: false, error: `FCM_${res.status}` };
     }
 
-    return true;
+    return { token: payload.token, success: true };
   } catch (err) {
     console.error('FCM send exception:', err);
-    return false;
+    return {
+      token: payload.token,
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
+/**
+ * Sends the same notification to many device tokens with bounded concurrency.
+ * FCM's HTTP v1 endpoint accepts one token per request, so fan-out is capped to
+ * keep Worker subrequest usage predictable for large institute audiences.
+ */
+export async function sendFcmNotifications(
+  env: Env,
+  tokens: string[],
+  notification: Omit<FcmNotificationPayload, 'token'>,
+  concurrency = 6
+): Promise<{ sent: number; failed: number; results: FcmSendResult[] }> {
+  const uniqueTokens = Array.from(new Set(tokens.map((t) => String(t || '').trim()).filter(Boolean)));
+  const results: FcmSendResult[] = [];
+  const safeConcurrency = Math.max(1, Math.min(concurrency, 20));
+
+  for (let i = 0; i < uniqueTokens.length; i += safeConcurrency) {
+    const batch = uniqueTokens.slice(i, i + safeConcurrency);
+    const batchResults = await Promise.all(
+      batch.map((token) => sendFcmNotificationDetailed(env, { ...notification, token }))
+    );
+    results.push(...batchResults);
+  }
+
+  const sent = results.filter((r) => r.success).length;
+  return { sent, failed: results.length - sent, results };
+}

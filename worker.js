@@ -434,6 +434,7 @@ const DEFAULT_LIMITS = {
     subscription: { maxRequests: 60, windowMs: 60 * 1000, keyPrefix: 'rl:sub:' }, // 60/min for subscription
     admin: { maxRequests: 30, windowMs: 60 * 1000, keyPrefix: 'rl:admin:' }, // 30/min for admin
     auth: { maxRequests: 10, windowMs: 60 * 1000, keyPrefix: 'rl:auth:' }, // 10/min for auth endpoints
+    otp: { maxRequests: 5, windowMs: 15 * 60 * 1000, keyPrefix: 'rl:otp:' }, // 5 per 15 min for OTP endpoints
 };
 let memoryStore = new Map();
 const MEMORY_STORE_MAX_SIZE = 10000;
@@ -656,49 +657,78 @@ async function getGoogleOAuthToken(env, scopes = DEFAULT_GOOGLE_SCOPES) {
 }
 
 // === src/firebase/fcm.ts ===
+function buildFcmMessage(payload) {
+    return {
+        message: {
+            token: payload.token,
+            notification: {
+                title: payload.title,
+                body: payload.body,
+                ...(payload.imageUrl ? { image: payload.imageUrl } : {}),
+            },
+            data: payload.data || {},
+            android: {
+                priority: payload.priority || 'high',
+                notification: {
+                    channel_id: payload.channelId || 'subscription_alerts',
+                    sound: payload.sound || 'default',
+                    ...(payload.clickAction ? { click_action: payload.clickAction } : {}),
+                },
+            },
+        },
+    };
+}
 async function sendFcmNotification(env, payload) {
+    const result = await sendFcmNotificationDetailed(env, payload);
+    return result.success;
+}
+async function sendFcmNotificationDetailed(env, payload) {
     if (!payload.token || payload.token.trim().length === 0) {
-        return false;
+        return { token: payload.token || '', success: false, error: 'EMPTY_TOKEN' };
     }
     try {
         const accessToken = await getGoogleOAuthToken(env);
         const url = `https://fcm.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/messages:send`;
-        const message = {
-            message: {
-                token: payload.token,
-                notification: {
-                    title: payload.title,
-                    body: payload.body,
-                },
-                data: payload.data || {},
-                android: {
-                    priority: 'high',
-                    notification: {
-                        channel_id: 'subscription_alerts',
-                        sound: 'default',
-                    },
-                },
-            },
-        };
         const res = await fetch(url, {
             method: 'POST',
             headers: {
                 Authorization: `Bearer ${accessToken}`,
                 'Content-Type': 'application/json',
             },
-            body: JSON.stringify(message),
+            body: JSON.stringify(buildFcmMessage(payload)),
         });
         if (!res.ok) {
             const err = await res.text();
             console.warn(`FCM send warning (${res.status}):`, err);
-            return false;
+            return { token: payload.token, success: false, error: `FCM_${res.status}` };
         }
-        return true;
+        return { token: payload.token, success: true };
     }
     catch (err) {
         console.error('FCM send exception:', err);
-        return false;
+        return {
+            token: payload.token,
+            success: false,
+            error: err instanceof Error ? err.message : String(err),
+        };
     }
+}
+/**
+ * Sends the same notification to many device tokens with bounded concurrency.
+ * FCM's HTTP v1 endpoint accepts one token per request, so fan-out is capped to
+ * keep Worker subrequest usage predictable for large institute audiences.
+ */
+async function sendFcmNotifications(env, tokens, notification, concurrency = 6) {
+    const uniqueTokens = Array.from(new Set(tokens.map((t) => String(t || '').trim()).filter(Boolean)));
+    const results = [];
+    const safeConcurrency = Math.max(1, Math.min(concurrency, 20));
+    for (let i = 0; i < uniqueTokens.length; i += safeConcurrency) {
+        const batch = uniqueTokens.slice(i, i + safeConcurrency);
+        const batchResults = await Promise.all(batch.map((token) => sendFcmNotificationDetailed(env, { ...notification, token })));
+        results.push(...batchResults);
+    }
+    const sent = results.filter((r) => r.success).length;
+    return { sent, failed: results.length - sent, results };
 }
 
 // === src/firebase/firestore.ts ===
@@ -1219,6 +1249,573 @@ async function verifyAdminUser(uid, env, firestore) {
         return true;
     }
     throw new ForbiddenError('Administrator permissions required for this operation');
+}
+
+// === src/services/email-service.ts ===
+const EMAIL_ADDRESS_REGEX = /^[^\s@<>()[\]\\,;:\s@"]+@[^\s@<>()[\]\\,;:\s@"]+\.[^\s@<>()[\]\\,;:\s@"]+$/;
+function escapeHtml(input) {
+    return input
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+/**
+ * Prevents SMTP header / CRLF injection by stripping CR/LF and control characters.
+ */
+function sanitizeHeaderValue(input) {
+    return input.replace(/[\r\n\0]+/g, ' ').trim();
+}
+/**
+ * Escapes leading dots on lines per RFC 5321 Section 4.5.2 (transparency).
+ */
+function dotStuffSmtpBody(body) {
+    return body.replace(/\r?\n/g, '\r\n').replace(/(^|\r\n)\./g, '$1..');
+}
+function toBase64Utf8(value) {
+    const bytes = new TextEncoder().encode(value);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) {
+        binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary);
+}
+function buildOtpEmailTemplate(params) {
+    const safeOtp = escapeHtml(params.otp);
+    const purposeLabel = params.purpose === 'password_reset'
+        ? 'Password Reset'
+        : params.purpose === 'login_verification'
+            ? 'Login Verification'
+            : 'Email Verification';
+    const subject = `RyuBreed Academia — ${purposeLabel} Code (${params.otp})`;
+    const text = [
+        `RyuBreed Academia — ${purposeLabel}`,
+        '',
+        `Your one-time verification code is: ${params.otp}`,
+        `This code expires in ${params.expiryMinutes} minutes.`,
+        '',
+        'If you did not request this code, please ignore this email.',
+    ].join('\n');
+    const html = `
+<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; color: #111827;">
+  <h2 style="margin: 0 0 12px; font-size: 20px; color: #0f172a;">RyuBreed Academia</h2>
+  <p style="margin: 0 0 16px; font-size: 14px; color: #334155;">Use the verification code below to complete your <strong>${escapeHtml(purposeLabel)}</strong>:</p>
+  <div style="background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 8px; padding: 16px; text-align: center; margin: 16px 0;">
+    <span style="font-size: 32px; font-weight: 700; letter-spacing: 8px; color: #0f172a;">${safeOtp}</span>
+  </div>
+  <p style="margin: 0 0 8px; font-size: 13px; color: #475569;">This code is valid for <strong>${params.expiryMinutes} minutes</strong> and can only be used once.</p>
+  <p style="margin: 16px 0 0; font-size: 12px; color: #64748b;">If you did not request this code, you can safely ignore this email.</p>
+</div>`.trim();
+    return { subject, html, text };
+}
+function buildLoginNotificationTemplate(params) {
+    const safeEmail = escapeHtml(params.email);
+    const safeTime = escapeHtml(params.timestampIso);
+    const safeMethod = escapeHtml(params.method || 'Email & Password');
+    const safeDevice = params.deviceInfo ? escapeHtml(params.deviceInfo) : null;
+    const safeIp = params.ipAddress ? escapeHtml(params.ipAddress) : null;
+    const subject = 'RyuBreed Academia — New Sign-In Detected';
+    const textLines = [
+        'RyuBreed Academia — Security Alert',
+        '',
+        `A sign-in to your account (${params.email}) was recorded.`,
+        `Time (UTC): ${params.timestampIso}`,
+        `Method: ${params.method || 'Email & Password'}`,
+    ];
+    if (params.deviceInfo)
+        textLines.push(`Device: ${params.deviceInfo}`);
+    if (params.ipAddress)
+        textLines.push(`IP Address: ${params.ipAddress}`);
+    textLines.push('', 'If this was not you, please reset your password immediately.');
+    const html = `
+<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; color: #111827;">
+  <h2 style="margin: 0 0 12px; font-size: 20px; color: #0f172a;">New Sign-In to RyuBreed Academia</h2>
+  <p style="margin: 0 0 16px; font-size: 14px; color: #334155;">We detected a new sign-in to <strong>${safeEmail}</strong>:</p>
+  <table style="width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 16px;">
+    <tr><td style="padding: 6px 0; color: #64748b;">Time (UTC)</td><td style="padding: 6px 0; color: #0f172a; font-weight: 500;">${safeTime}</td></tr>
+    <tr><td style="padding: 6px 0; color: #64748b;">Method</td><td style="padding: 6px 0; color: #0f172a; font-weight: 500;">${safeMethod}</td></tr>
+    ${safeDevice ? `<tr><td style="padding: 6px 0; color: #64748b;">Device</td><td style="padding: 6px 0; color: #0f172a; font-weight: 500;">${safeDevice}</td></tr>` : ''}
+    ${safeIp ? `<tr><td style="padding: 6px 0; color: #64748b;">IP Address</td><td style="padding: 6px 0; color: #0f172a; font-weight: 500;">${safeIp}</td></tr>` : ''}
+  </table>
+  <p style="margin: 0; font-size: 12px; color: #dc2626;">If you did not sign in, please reset your password immediately.</p>
+</div>`.trim();
+    return { subject, html, text: textLines.join('\n') };
+}
+class SmtpLineReader {
+    reader;
+    decoder = new TextDecoder();
+    buffer = '';
+    constructor(readable) {
+        this.reader = readable.getReader();
+    }
+    async readResponse(timeoutMs = 15000) {
+        const lines = [];
+        const deadline = Date.now() + timeoutMs;
+        while (true) {
+            const nlIndex = this.buffer.indexOf('\n');
+            if (nlIndex !== -1) {
+                const rawLine = this.buffer.slice(0, nlIndex).replace(/\r$/, '');
+                this.buffer = this.buffer.slice(nlIndex + 1);
+                lines.push(rawLine);
+                // Multi-line SMTP reply has '-' at index 3; final line has ' ' or end-of-line
+                if (/^\d{3}(?: |$)/.test(rawLine)) {
+                    return {
+                        code: parseInt(rawLine.slice(0, 3), 10),
+                        lines,
+                    };
+                }
+                continue;
+            }
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) {
+                throw new Error('SMTP server response timeout');
+            }
+            const readPromise = this.reader.read();
+            const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('SMTP server response timeout')), remaining));
+            const { value, done } = await Promise.race([readPromise, timeoutPromise]);
+            if (done) {
+                throw new Error('SMTP connection closed unexpectedly');
+            }
+            if (value) {
+                this.buffer += this.decoder.decode(value, { stream: true });
+            }
+        }
+    }
+    release() {
+        try {
+            this.reader.releaseLock();
+        }
+        catch {
+            // ignore if already released
+        }
+    }
+}
+class EmailService {
+    env;
+    socketConnector;
+    constructor(env, socketConnector) {
+        this.env = env;
+        this.socketConnector = socketConnector;
+    }
+    async openSocket(hostname, port, secureTransport) {
+        if (this.socketConnector) {
+            return this.socketConnector({ hostname, port }, { secureTransport, allowHalfOpen: false });
+        }
+        // Dynamic import avoids breaking Node.js test runner while using native Worker sockets in production.
+        const mod = (await import('cloudflare:sockets'));
+        return mod.connect({ hostname, port }, { secureTransport, allowHalfOpen: false });
+    }
+    extractEmailAddress(header) {
+        const clean = sanitizeHeaderValue(header);
+        const match = clean.match(/<([^>]+)>/);
+        return (match ? match[1] : clean).trim();
+    }
+    async sendEmail(payload) {
+        const host = (this.env.SMTP_HOST || 'smtp.gmail.com').trim();
+        const port = Number(this.env.SMTP_PORT || 587);
+        const user = (this.env.SMTP_USER || '').trim();
+        const pass = (this.env.SMTP_PASS || '').trim();
+        const useTlsFlag = String(this.env.SMTP_USE_TLS ?? 'true').toLowerCase() !== 'false';
+        if (!user || !pass) {
+            if ((this.env.ENVIRONMENT || '').toLowerCase() === 'production') {
+                return {
+                    sent: false,
+                    provider: 'smtp',
+                    error: 'SMTP service is not configured (missing SMTP_USER or SMTP_PASS)',
+                };
+            }
+            console.warn(`[EmailService] SMTP credentials not configured; skipping email to ${payload.to}`);
+            return {
+                sent: true,
+                skipped: true,
+                provider: 'smtp-noop',
+            };
+        }
+        const recipient = this.extractEmailAddress(payload.to);
+        if (!EMAIL_ADDRESS_REGEX.test(recipient)) {
+            return {
+                sent: false,
+                provider: 'smtp',
+                error: 'Invalid recipient email address',
+            };
+        }
+        const fromHeader = sanitizeHeaderValue(this.env.SMTP_FROM || `RyuBreed Academia <${user}>`);
+        const senderEnvelope = this.extractEmailAddress(fromHeader);
+        if (!EMAIL_ADDRESS_REGEX.test(senderEnvelope)) {
+            return {
+                sent: false,
+                provider: 'smtp',
+                error: 'Invalid SMTP_FROM sender address',
+            };
+        }
+        const safeSubject = sanitizeHeaderValue(payload.subject);
+        const implicitTls = port === 465;
+        const initialTransport = implicitTls
+            ? 'on'
+            : useTlsFlag
+                ? 'starttls'
+                : 'off';
+        let socket = null;
+        let reader = null;
+        let writer = null;
+        const encoder = new TextEncoder();
+        const writeCmd = async (line) => {
+            if (!writer)
+                throw new Error('SMTP writer unavailable');
+            await writer.write(encoder.encode(`${line}\r\n`));
+        };
+        const expectCode = async (expected, step) => {
+            if (!reader)
+                throw new Error('SMTP reader unavailable');
+            const res = await reader.readResponse();
+            if (!expected.includes(res.code)) {
+                throw new Error(`SMTP ${step} failed (${res.code}): ${res.lines.join(' ')}`);
+            }
+            return res;
+        };
+        try {
+            socket = await this.openSocket(host, port, initialTransport);
+            reader = new SmtpLineReader(socket.readable);
+            writer = socket.writable.getWriter();
+            // 1. Server greeting
+            await expectCode([220], 'greeting');
+            // 2. EHLO
+            await writeCmd('EHLO ryubreed-worker.local');
+            await expectCode([250], 'EHLO');
+            // 3. Upgrade via STARTTLS before sending credentials when not on implicit TLS (465)
+            if (!implicitTls && useTlsFlag) {
+                if (typeof socket.startTls !== 'function') {
+                    throw new Error('SMTP STARTTLS not supported by socket');
+                }
+                await writeCmd('STARTTLS');
+                await expectCode([220], 'STARTTLS');
+                reader.release();
+                writer.releaseLock();
+                socket = socket.startTls();
+                reader = new SmtpLineReader(socket.readable);
+                writer = socket.writable.getWriter();
+                await writeCmd('EHLO ryubreed-worker.local');
+                await expectCode([250], 'EHLO after STARTTLS');
+            }
+            // 4. Authenticate via AUTH LOGIN (compatible with Gmail, Outlook, Zoho, custom SMTP)
+            await writeCmd('AUTH LOGIN');
+            await expectCode([334], 'AUTH LOGIN');
+            await writeCmd(toBase64Utf8(user));
+            await expectCode([334], 'AUTH username');
+            await writeCmd(toBase64Utf8(pass));
+            await expectCode([235], 'AUTH password');
+            // 5. Envelope
+            await writeCmd(`MAIL FROM:<${senderEnvelope}>`);
+            await expectCode([250], 'MAIL FROM');
+            await writeCmd(`RCPT TO:<${recipient}>`);
+            await expectCode([250, 251], 'RCPT TO');
+            // 6. Message DATA (RFC 5322 multipart/alternative with RFC 5321 dot-stuffing)
+            await writeCmd('DATA');
+            await expectCode([354], 'DATA');
+            const boundary = `ryubreed_${crypto.randomUUID().replace(/-/g, '')}`;
+            const messageId = `<${crypto.randomUUID()}@ryubreed.com>`;
+            const mimeMessage = [
+                `From: ${fromHeader}`,
+                `To: <${recipient}>`,
+                `Subject: ${safeSubject}`,
+                `Date: ${new Date().toUTCString()}`,
+                `Message-ID: ${messageId}`,
+                'MIME-Version: 1.0',
+                `Content-Type: multipart/alternative; boundary="${boundary}"`,
+                '',
+                `--${boundary}`,
+                'Content-Type: text/plain; charset=UTF-8',
+                'Content-Transfer-Encoding: 8bit',
+                '',
+                payload.text,
+                '',
+                `--${boundary}`,
+                'Content-Type: text/html; charset=UTF-8',
+                'Content-Transfer-Encoding: 8bit',
+                '',
+                payload.html,
+                '',
+                `--${boundary}--`,
+            ].join('\r\n');
+            const stuffed = dotStuffSmtpBody(mimeMessage);
+            await writer.write(encoder.encode(`${stuffed}\r\n.\r\n`));
+            await expectCode([250], 'DATA end');
+            await writeCmd('QUIT').catch(() => { });
+            return {
+                sent: true,
+                provider: 'smtp',
+                messageId,
+            };
+        }
+        catch (err) {
+            return {
+                sent: false,
+                provider: 'smtp',
+                error: err instanceof Error ? err.message : 'SMTP delivery error',
+            };
+        }
+        finally {
+            reader?.release();
+            try {
+                writer?.releaseLock();
+            }
+            catch {
+                // ignore
+            }
+            try {
+                await socket?.close();
+            }
+            catch {
+                // ignore
+            }
+        }
+    }
+}
+
+// === src/auth/otp-service.ts ===
+const OTP_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
+const OTP_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const OTP_MAX_ATTEMPTS = 5;
+const VALID_PURPOSES = new Set([
+    'email_verification',
+    'password_reset',
+    'login_verification',
+]);
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+function normalizeEmail(email) {
+    return email.trim().toLowerCase();
+}
+function validateOtpPurpose(purpose) {
+    const normalized = (purpose || 'email_verification').trim();
+    if (!VALID_PURPOSES.has(normalized)) {
+        throw new AppError('Invalid OTP purpose. Allowed: email_verification, password_reset, login_verification', 400, 'INVALID_OTP_PURPOSE');
+    }
+    return normalized;
+}
+/**
+ * Generates a cryptographically secure 6-digit numeric OTP without modulo bias.
+ */
+function generateNumericOtp(digits = 6) {
+    const modulus = 10 ** digits;
+    const maxUnbiased = Math.floor(0x100000000 / modulus) * modulus;
+    const buf = new Uint32Array(1);
+    while (true) {
+        crypto.getRandomValues(buf);
+        if (buf[0] < maxUnbiased) {
+            return (buf[0] % modulus).toString().padStart(digits, '0');
+        }
+    }
+}
+async function hashOtp(email, purpose, otp, secret) {
+    const encoder = new TextEncoder();
+    const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const message = `${normalizeEmail(email)}:${purpose}:${otp.trim()}`;
+    const sigBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(message));
+    return Array.from(new Uint8Array(sigBuffer))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+}
+class OtpService {
+    env;
+    firestore;
+    emailService;
+    constructor(env, firestore, emailService) {
+        this.env = env;
+        this.firestore = firestore;
+        this.emailService = emailService || new EmailService(env);
+    }
+    getHmacSecret() {
+        return (this.env.OTP_HMAC_SECRET ||
+            this.env.LICENSE_SIGNING_SECRET ||
+            'ryubreed-otp-hmac-fallback-secret');
+    }
+    async sendOtp(params) {
+        if (!params.email || !EMAIL_REGEX.test(params.email.trim())) {
+            throw new AppError('A valid email address is required', 400, 'INVALID_EMAIL');
+        }
+        const email = normalizeEmail(params.email);
+        const purpose = validateOtpPurpose(params.purpose);
+        const otp = generateNumericOtp(6);
+        const otpHash = await hashOtp(email, purpose, otp, this.getHmacSecret());
+        // 1. Send email BEFORE invalidating prior unused OTPs so transient email failures
+        //    do not lock the user out of an already-delivered valid code.
+        const template = buildOtpEmailTemplate({
+            otp,
+            purpose,
+            expiryMinutes: Math.round(OTP_EXPIRY_MS / 60000),
+        });
+        const emailResult = await this.emailService.sendEmail({
+            to: email,
+            subject: template.subject,
+            html: template.html,
+            text: template.text,
+        });
+        if (!emailResult.sent) {
+            throw new AppError(emailResult.error || 'Failed to deliver verification email', 502, 'EMAIL_DELIVERY_FAILED');
+        }
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const expiresAtMs = nowMs + OTP_EXPIRY_MS;
+        const expiresAt = new Date(expiresAtMs).toISOString();
+        // 2. Invalidate prior unused OTPs for the same email + purpose.
+        const existing = await this.firestore.runQuery('email_otps', [
+            { field: 'email', op: 'EQUAL', value: email },
+            { field: 'isUsed', op: 'EQUAL', value: false },
+        ], 20);
+        const priorSamePurpose = existing.filter((doc) => String(doc.purpose || '') === purpose && typeof doc.id === 'string');
+        if (priorSamePurpose.length > 0) {
+            await Promise.all(priorSamePurpose.map((doc) => this.firestore.setDocument(`email_otps/${String(doc.id)}`, {
+                isUsed: true,
+                invalidatedAt: nowIso,
+            }, true)));
+        }
+        // 3. Persist the new hashed OTP with strict 5-minute expiry.
+        const docId = `otp_${crypto.randomUUID()}`;
+        const newOtpDoc = {
+            id: docId,
+            email,
+            purpose,
+            userId: params.userId || null,
+            otpHash,
+            attempts: 0,
+            maxAttempts: OTP_MAX_ATTEMPTS,
+            isUsed: false,
+            createdAt: nowIso,
+            expiresAt,
+            expiresAtMs,
+        };
+        await this.firestore.setDocument(`email_otps/${docId}`, newOtpDoc, false);
+        return {
+            sent: true,
+            email,
+            purpose,
+            expiresInSeconds: Math.round(OTP_EXPIRY_MS / 1000),
+            expiresAt,
+            ...(emailResult.skipped ? { skippedEmail: true } : {}),
+        };
+    }
+    async verifyOtp(params) {
+        if (!params.email || !EMAIL_REGEX.test(params.email.trim())) {
+            throw new AppError('A valid email address is required', 400, 'INVALID_EMAIL');
+        }
+        const email = normalizeEmail(params.email);
+        const purpose = validateOtpPurpose(params.purpose);
+        const otp = (params.otp || '').trim();
+        if (!/^\d{6}$/.test(otp)) {
+            throw new AppError('OTP must be a 6-digit numeric code', 400, 'INVALID_OTP_FORMAT');
+        }
+        const records = await this.firestore.runQuery('email_otps', [
+            { field: 'email', op: 'EQUAL', value: email },
+            { field: 'isUsed', op: 'EQUAL', value: false },
+        ], 20);
+        const candidates = records
+            .filter((doc) => String(doc.purpose || '') === purpose)
+            .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+        if (candidates.length === 0) {
+            throw new AppError('No active OTP found. Please request a new code.', 400, 'OTP_NOT_FOUND');
+        }
+        const latest = candidates[0];
+        const docId = String(latest.id || '');
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const expiresAtMs = typeof latest.expiresAtMs === 'number'
+            ? latest.expiresAtMs
+            : Date.parse(String(latest.expiresAt || ''));
+        if (!Number.isFinite(expiresAtMs) || nowMs > expiresAtMs) {
+            if (docId) {
+                await this.firestore.setDocument(`email_otps/${docId}`, {
+                    isUsed: true,
+                    expiredAt: nowIso,
+                });
+            }
+            throw new AppError('OTP has expired. Please request a new code.', 400, 'OTP_EXPIRED');
+        }
+        const currentAttempts = typeof latest.attempts === 'number' ? latest.attempts : 0;
+        const maxAttempts = typeof latest.maxAttempts === 'number' ? latest.maxAttempts : OTP_MAX_ATTEMPTS;
+        if (currentAttempts >= maxAttempts) {
+            if (docId) {
+                await this.firestore.setDocument(`email_otps/${docId}`, { isUsed: true });
+            }
+            throw new AppError('Maximum OTP attempts exceeded. Please request a new code.', 429, 'OTP_MAX_ATTEMPTS');
+        }
+        const expectedHash = await hashOtp(email, purpose, otp, this.getHmacSecret());
+        const storedHash = String(latest.otpHash || '');
+        const isValid = timingSafeEqualStrings(expectedHash, storedHash);
+        if (!isValid) {
+            const nextAttempts = currentAttempts + 1;
+            const locked = nextAttempts >= maxAttempts;
+            if (docId) {
+                await this.firestore.setDocument(`email_otps/${docId}`, {
+                    attempts: nextAttempts,
+                    ...(locked ? { isUsed: true } : {}),
+                });
+            }
+            if (locked) {
+                throw new AppError('Maximum OTP attempts exceeded. Please request a new code.', 429, 'OTP_MAX_ATTEMPTS');
+            }
+            throw new AppError(`Invalid OTP code. ${maxAttempts - nextAttempts} attempt(s) remaining.`, 400, 'INVALID_OTP');
+        }
+        if (docId) {
+            await this.firestore.setDocument(`email_otps/${docId}`, {
+                isUsed: true,
+                verifiedAt: nowIso,
+            });
+        }
+        if (purpose === 'email_verification' && typeof latest.userId === 'string' && latest.userId) {
+            await this.firestore
+                .setDocument(`institutes/${latest.userId}`, {
+                emailOtpVerifiedAt: nowIso,
+                updatedAt: nowIso,
+            })
+                .catch(() => null);
+        }
+        return {
+            verified: true,
+            email,
+            purpose,
+            verifiedAt: nowIso,
+        };
+    }
+    /**
+     * Best-effort login notification email. Never throws so email delivery issues
+     * do not block user authentication.
+     */
+    async sendLoginNotification(params) {
+        if (!params.email || !EMAIL_REGEX.test(params.email.trim())) {
+            return { notified: false, error: 'Invalid email address' };
+        }
+        const email = normalizeEmail(params.email);
+        const timestampIso = new Date().toISOString();
+        const template = buildLoginNotificationTemplate({
+            email,
+            timestampIso,
+            method: params.method,
+            deviceInfo: params.deviceInfo,
+            ipAddress: params.ipAddress,
+        });
+        try {
+            const result = await this.emailService.sendEmail({
+                to: email,
+                subject: template.subject,
+                html: template.html,
+                text: template.text,
+            });
+            if (!result.sent) {
+                console.warn(`[OtpService] Login notification failed for ${email}: ${result.error}`);
+                return { notified: false, error: result.error };
+            }
+            return {
+                notified: true,
+                ...(result.skipped ? { skipped: true } : {}),
+            };
+        }
+        catch (err) {
+            const message = err instanceof Error ? err.message : 'Unknown email error';
+            console.warn(`[OtpService] Login notification exception for ${email}: ${message}`);
+            return { notified: false, error: message };
+        }
+    }
 }
 
 // === src/subscription/plans.ts ===
@@ -2335,13 +2932,32 @@ const VALID_TARGET_TYPES = new Set([
     'trial',
     'active',
     'expired_or_revoked',
+    'expiring_soon',
 ]);
+const VALID_DELIVERY_CHANNELS = new Set(['in_app', 'fcm', 'both']);
+const DEFAULT_EXPIRING_WITHIN_DAYS = 7;
+const MAX_PUSH_RECIPIENTS = 500;
 function sanitizeText(raw) {
     return raw.replace(/[<>]/g, '').trim();
 }
 function normalizeTargetType(raw) {
     const str = typeof raw === 'string' ? raw.trim() : 'all';
     return VALID_TARGET_TYPES.has(str) ? str : 'all';
+}
+function normalizeDeliveryChannel(raw, fallback = 'in_app') {
+    const str = typeof raw === 'string' ? raw.trim() : '';
+    return VALID_DELIVERY_CHANNELS.has(str) ? str : fallback;
+}
+function normalizeExpiringWithinDays(raw, fallback = DEFAULT_EXPIRING_WITHIN_DAYS) {
+    if (raw === null || raw === undefined || raw === '')
+        return fallback;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed))
+        return fallback;
+    return Math.max(1, Math.min(90, Math.round(parsed)));
+}
+function includesPush(channel) {
+    return channel === 'fcm' || channel === 'both';
 }
 function resolveInstituteTargetContext(inst, sub) {
     const instituteId = String(inst.instituteId || inst._id || inst.id || '').trim();
@@ -2351,9 +2967,22 @@ function resolveInstituteTargetContext(inst, sub) {
     const subscriptionStatus = String(sub?.status || inst.licenseStatus || inst.subscriptionStatus || 'unsubscribed')
         .trim()
         .toLowerCase();
-    return { instituteId, planId, subscriptionStatus };
+    const expiresAtRaw = sub?.endAt ||
+        sub?.validUntil ||
+        inst.trialEndsAt ||
+        inst.subscriptionEndsAt ||
+        inst.subscriptionExpiresAt ||
+        inst.validUntil ||
+        inst.licenseValidUntil ||
+        null;
+    const expiresAt = typeof expiresAtRaw === 'string' && Number.isFinite(Date.parse(expiresAtRaw))
+        ? new Date(expiresAtRaw).toISOString()
+        : null;
+    const ownerUidRaw = inst.ownerUid || inst.uid || inst.adminUid || inst.createdBy || null;
+    const ownerUid = typeof ownerUidRaw === 'string' && ownerUidRaw.trim() ? ownerUidRaw.trim() : null;
+    return { instituteId, planId, subscriptionStatus, expiresAt, ownerUid };
 }
-function matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx) {
+function matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx, expiringWithinDays = DEFAULT_EXPIRING_WITHIN_DAYS, nowMs = Date.now()) {
     switch (targetType) {
         case 'all':
             return true;
@@ -2371,107 +3000,107 @@ function matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx
             return (ctx.subscriptionStatus === 'expired' ||
                 ctx.subscriptionStatus === 'cancelled' ||
                 ctx.subscriptionStatus === 'revoked');
+        case 'expiring_soon': {
+            if (ctx.subscriptionStatus !== 'active' && ctx.subscriptionStatus !== 'trial')
+                return false;
+            if (!ctx.expiresAt)
+                return false;
+            const expiresMs = Date.parse(ctx.expiresAt);
+            if (!Number.isFinite(expiresMs) || expiresMs <= nowMs)
+                return false;
+            const daysLeft = Math.ceil((expiresMs - nowMs) / (24 * 60 * 60 * 1000));
+            return daysLeft <= expiringWithinDays;
+        }
         default:
             return false;
     }
 }
+function normalizeAnnouncement(r, nowMs = Date.now()) {
+    const endsAt = typeof r.endsAt === 'string' ? r.endsAt : null;
+    const rawStatus = (typeof r.status === 'string' ? r.status : 'draft');
+    const isExpired = endsAt &&
+        Number.isFinite(Date.parse(endsAt)) &&
+        Date.parse(endsAt) <= nowMs &&
+        (rawStatus === 'published' || rawStatus === 'scheduled');
+    return {
+        id: String(r.id || r._id || ''),
+        title: String(r.title || ''),
+        message: String(r.message || ''),
+        type: (VALID_TYPES.has(String(r.type)) ? r.type : 'announcement'),
+        priority: (VALID_PRIORITIES.has(String(r.priority)) ? r.priority : 'normal'),
+        targetType: normalizeTargetType(r.targetType),
+        targetInstituteIds: Array.isArray(r.targetInstituteIds)
+            ? r.targetInstituteIds.map(String)
+            : [],
+        targetPlanIds: Array.isArray(r.targetPlanIds) ? r.targetPlanIds.map(String) : [],
+        status: isExpired ? 'expired' : rawStatus,
+        isActive: r.isActive !== false,
+        dismissible: r.dismissible !== false,
+        startsAt: typeof r.startsAt === 'string' ? r.startsAt : null,
+        endsAt,
+        deliveryChannel: normalizeDeliveryChannel(r.deliveryChannel, 'in_app'),
+        expiringWithinDays: normalizeExpiringWithinDays(r.expiringWithinDays),
+        createdBy: String(r.createdBy || ''),
+        createdAt: String(r.createdAt || ''),
+        updatedAt: String(r.updatedAt || ''),
+        publishedAt: typeof r.publishedAt === 'string' ? r.publishedAt : null,
+        pushStatus: (['not_requested', 'pending', 'sending', 'sent', 'partial', 'failed', 'skipped'].includes(String(r.pushStatus))
+            ? r.pushStatus
+            : 'not_requested'),
+        pushSentAt: typeof r.pushSentAt === 'string' ? r.pushSentAt : null,
+        pushRecipients: Number(r.pushRecipients) || 0,
+        pushDeviceCount: Number(r.pushDeviceCount) || 0,
+        pushDelivered: Number(r.pushDelivered) || 0,
+        pushFailed: Number(r.pushFailed) || 0,
+        lastPushError: typeof r.lastPushError === 'string' ? r.lastPushError : null,
+    };
+}
 async function listAnnouncements(firestore, limit = 100) {
     const rows = await firestore.runQuery('system_announcements', [], limit).catch(() => []);
     const nowMs = Date.now();
-    return rows.map((r) => {
-        const endsAt = typeof r.endsAt === 'string' ? r.endsAt : null;
-        const rawStatus = (typeof r.status === 'string' ? r.status : 'draft');
-        const isExpired = endsAt &&
-            Number.isFinite(Date.parse(endsAt)) &&
-            Date.parse(endsAt) <= nowMs &&
-            (rawStatus === 'published' || rawStatus === 'scheduled');
-        return {
-            id: String(r.id || r._id || ''),
-            title: String(r.title || ''),
-            message: String(r.message || ''),
-            type: (VALID_TYPES.has(String(r.type)) ? r.type : 'announcement'),
-            priority: (VALID_PRIORITIES.has(String(r.priority)) ? r.priority : 'normal'),
-            targetType: normalizeTargetType(r.targetType),
-            targetInstituteIds: Array.isArray(r.targetInstituteIds)
-                ? r.targetInstituteIds.map(String)
-                : [],
-            targetPlanIds: Array.isArray(r.targetPlanIds) ? r.targetPlanIds.map(String) : [],
-            status: isExpired ? 'expired' : rawStatus,
-            isActive: r.isActive !== false,
-            dismissible: r.dismissible !== false,
-            startsAt: typeof r.startsAt === 'string' ? r.startsAt : null,
-            endsAt,
-            deliveryChannel: 'in_app',
-            createdBy: String(r.createdBy || ''),
-            createdAt: String(r.createdAt || ''),
-            updatedAt: String(r.updatedAt || ''),
-            publishedAt: typeof r.publishedAt === 'string' ? r.publishedAt : null,
-        };
-    });
+    return rows.map((r) => normalizeAnnouncement(r, nowMs));
 }
-async function listActiveAnnouncementsForInstitute(firestore, instituteId) {
-    const all = await listAnnouncements(firestore, 100);
-    const nowMs = Date.now();
-    let targetCtx = {
-        instituteId: instituteId || '',
-        planId: 'free',
-        subscriptionStatus: 'unsubscribed',
-    };
-    const needsSubscriptionContext = all.some((a) => a.targetType === 'plan' ||
-        a.targetType === 'trial' ||
-        a.targetType === 'active' ||
-        a.targetType === 'expired_or_revoked');
-    if (instituteId && needsSubscriptionContext) {
-        const inst = await firestore
-            .getDocument(`institutes/${instituteId}`)
+async function resolveSubscriptionForInstitute(firestore, instituteId, inst) {
+    const activeSubId = inst?.activeSubscriptionId ? String(inst.activeSubscriptionId) : '';
+    if (activeSubId) {
+        const sub = await firestore
+            .getDocument(`subscriptions/${activeSubId}`)
             .catch(() => null);
-        let sub = null;
-        const activeSubId = inst?.activeSubscriptionId ? String(inst.activeSubscriptionId) : '';
-        if (activeSubId) {
-            sub = await firestore
-                .getDocument(`subscriptions/${activeSubId}`)
-                .catch(() => null);
-        }
-        if (!sub) {
-            const subs = await firestore
-                .runQuery('subscriptions', [{ field: 'instituteId', op: 'EQUAL', value: instituteId }], 5)
-                .catch(() => []);
-            if (subs.length > 0)
-                sub = subs[0];
-        }
-        targetCtx = resolveInstituteTargetContext(inst || { instituteId }, sub);
+        if (sub)
+            return sub;
     }
-    return all.filter((a) => {
-        if (!a.isActive)
-            return false;
-        if (a.status === 'cancelled' || a.status === 'expired' || a.status === 'draft') {
-            return false;
-        }
-        if (a.startsAt && Number.isFinite(Date.parse(a.startsAt)) && Date.parse(a.startsAt) > nowMs) {
-            return false;
-        }
-        if (a.endsAt && Number.isFinite(Date.parse(a.endsAt)) && Date.parse(a.endsAt) <= nowMs) {
-            return false;
-        }
-        if (a.targetType === 'all')
-            return true;
-        if (!instituteId)
-            return false;
-        return matchesTargetContext(a.targetType, a.targetInstituteIds, a.targetPlanIds, targetCtx);
-    });
+    const subs = await firestore
+        .runQuery('subscriptions', [{ field: 'instituteId', op: 'EQUAL', value: instituteId }], 5)
+        .catch(() => []);
+    return subs[0] || null;
 }
-async function previewAnnouncementAudience(firestore, input) {
-    const targetType = normalizeTargetType(input.targetType);
-    const targetInstituteIds = Array.isArray(input.targetInstituteIds)
-        ? Array.from(new Set(input.targetInstituteIds.map((x) => String(x).trim()).filter(Boolean)))
-        : [];
-    const targetPlanIds = Array.isArray(input.targetPlanIds)
-        ? Array.from(new Set(input.targetPlanIds.map((x) => String(x).trim()).filter(Boolean)))
-        : [];
-    const [institutes, subscriptions] = await Promise.all([
-        firestore.runQuery('institutes', [], 1000).catch(() => []),
-        firestore.runQuery('subscriptions', [], 1000).catch(() => []),
-    ]);
+async function resolveMatchedInstitutes(firestore, targetType, targetInstituteIds, targetPlanIds, expiringWithinDays, preloaded) {
+    const nowMs = Date.now();
+    if (targetType === 'selected') {
+        const matched = [];
+        for (const rawId of targetInstituteIds) {
+            const instituteId = String(rawId || '').trim();
+            if (!instituteId)
+                continue;
+            const inst = await firestore
+                .getDocument(`institutes/${instituteId}`)
+                .catch(() => null);
+            if (!inst)
+                continue;
+            const sub = await resolveSubscriptionForInstitute(firestore, instituteId, inst);
+            const ctx = resolveInstituteTargetContext({ ...inst, instituteId }, sub);
+            if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx, expiringWithinDays, nowMs)) {
+                matched.push({ ...ctx, name: String(inst.name || instituteId) });
+            }
+        }
+        return matched;
+    }
+    const [institutes, subscriptions] = preloaded
+        ? [preloaded.institutes, preloaded.subscriptions]
+        : await Promise.all([
+            firestore.runQuery('institutes', [], 1000).catch(() => []),
+            firestore.runQuery('subscriptions', [], 1000).catch(() => []),
+        ]);
     const subById = new Map();
     const subByInst = new Map();
     for (const s of subscriptions) {
@@ -2482,7 +3111,7 @@ async function previewAnnouncementAudience(firestore, input) {
         if (iid && !subByInst.has(iid))
             subByInst.set(iid, s);
     }
-    const matchedInstituteIds = [];
+    const matched = [];
     for (const inst of institutes) {
         const iid = String(inst.instituteId || inst._id || inst.id || '').trim();
         if (!iid)
@@ -2490,18 +3119,240 @@ async function previewAnnouncementAudience(firestore, input) {
         const activeSubId = inst.activeSubscriptionId ? String(inst.activeSubscriptionId) : '';
         const sub = (activeSubId ? subById.get(activeSubId) : null) || subByInst.get(iid) || null;
         const ctx = resolveInstituteTargetContext(inst, sub);
-        if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx)) {
-            matchedInstituteIds.push(iid);
+        if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx, expiringWithinDays, nowMs)) {
+            matched.push({ ...ctx, name: String(inst.name || iid) });
         }
     }
+    return matched;
+}
+async function listActiveAnnouncementsForInstitute(firestore, instituteId) {
+    const all = await listAnnouncements(firestore, 100);
+    const nowMs = Date.now();
+    let targetCtx = {
+        instituteId: instituteId || '',
+        planId: 'free',
+        subscriptionStatus: 'unsubscribed',
+        expiresAt: null,
+        ownerUid: null,
+    };
+    const needsSubscriptionContext = all.some((a) => a.targetType === 'plan' ||
+        a.targetType === 'trial' ||
+        a.targetType === 'active' ||
+        a.targetType === 'expired_or_revoked' ||
+        a.targetType === 'expiring_soon');
+    if (instituteId && needsSubscriptionContext) {
+        const inst = await firestore
+            .getDocument(`institutes/${instituteId}`)
+            .catch(() => null);
+        const sub = await resolveSubscriptionForInstitute(firestore, instituteId, inst);
+        targetCtx = resolveInstituteTargetContext(inst || { instituteId }, sub);
+    }
+    return all.filter((a) => {
+        if (!a.isActive)
+            return false;
+        if (a.status === 'cancelled' || a.status === 'expired' || a.status === 'draft') {
+            return false;
+        }
+        // FCM-only announcements are delivered as Android push, not in the in-app feed.
+        if (a.deliveryChannel === 'fcm')
+            return false;
+        if (a.startsAt && Number.isFinite(Date.parse(a.startsAt)) && Date.parse(a.startsAt) > nowMs) {
+            return false;
+        }
+        if (a.endsAt && Number.isFinite(Date.parse(a.endsAt)) && Date.parse(a.endsAt) <= nowMs) {
+            return false;
+        }
+        if (a.targetType === 'all')
+            return true;
+        if (!instituteId)
+            return false;
+        return matchesTargetContext(a.targetType, a.targetInstituteIds, a.targetPlanIds, targetCtx, a.expiringWithinDays, nowMs);
+    });
+}
+async function previewAnnouncementAudience(firestore, input) {
+    const targetType = normalizeTargetType(input.targetType);
+    const deliveryChannel = normalizeDeliveryChannel(input.deliveryChannel, 'in_app');
+    const expiringWithinDays = normalizeExpiringWithinDays(input.expiringWithinDays);
+    const targetInstituteIds = Array.isArray(input.targetInstituteIds)
+        ? Array.from(new Set(input.targetInstituteIds.map((x) => String(x).trim()).filter(Boolean)))
+        : [];
+    const targetPlanIds = Array.isArray(input.targetPlanIds)
+        ? Array.from(new Set(input.targetPlanIds.map((x) => String(x).trim()).filter(Boolean)))
+        : [];
+    const [institutes, subscriptions] = await Promise.all([
+        firestore.runQuery('institutes', [], 1000).catch(() => []),
+        firestore.runQuery('subscriptions', [], 1000).catch(() => []),
+    ]);
+    const matched = await resolveMatchedInstitutes(firestore, targetType, targetInstituteIds, targetPlanIds, expiringWithinDays, { institutes, subscriptions });
     return {
         targetType,
-        estimatedCount: matchedInstituteIds.length,
-        matchedInstituteIds: matchedInstituteIds.slice(0, 50),
+        deliveryChannel,
+        expiringWithinDays,
+        estimatedCount: matched.length,
+        matchedInstituteIds: matched.slice(0, 50).map((m) => m.instituteId),
+        matchedInstituteNames: matched.slice(0, 50).map((m) => m.name),
         totalEvaluated: institutes.length,
     };
 }
-async function saveAnnouncement(firestore, input, adminUid) {
+function collectTokens(source, tokens) {
+    if (!source)
+        return;
+    for (const key of ['fcmToken', 'fcm_token', 'deviceToken', 'pushToken', 'token']) {
+        const value = source[key];
+        if (typeof value === 'string' && value.trim())
+            tokens.add(value.trim());
+    }
+    for (const key of ['fcmTokens', 'deviceTokens', 'pushTokens', 'tokens']) {
+        const value = source[key];
+        if (Array.isArray(value)) {
+            for (const item of value) {
+                if (typeof item === 'string' && item.trim())
+                    tokens.add(item.trim());
+                else if (item && typeof item === 'object') {
+                    const nested = item.token || item.fcmToken;
+                    if (typeof nested === 'string' && nested.trim())
+                        tokens.add(nested.trim());
+                }
+            }
+        }
+    }
+}
+async function resolveInstituteFcmTokens(firestore, ctx) {
+    const tokens = new Set();
+    const [settingsFcm, settingsNotifications, instDoc] = await Promise.all([
+        firestore
+            .getDocument(`institutes/${ctx.instituteId}/settings/fcm`)
+            .catch(() => null),
+        firestore
+            .getDocument(`institutes/${ctx.instituteId}/settings/notifications`)
+            .catch(() => null),
+        firestore
+            .getDocument(`institutes/${ctx.instituteId}`)
+            .catch(() => null),
+    ]);
+    collectTokens(settingsFcm, tokens);
+    collectTokens(settingsNotifications, tokens);
+    collectTokens(instDoc, tokens);
+    const ownerUid = ctx.ownerUid ||
+        (instDoc && typeof instDoc.ownerUid === 'string' ? instDoc.ownerUid : null);
+    if (ownerUid) {
+        const userDoc = await firestore
+            .getDocument(`users/${ownerUid}`)
+            .catch(() => null);
+        collectTokens(userDoc, tokens);
+    }
+    return Array.from(tokens);
+}
+async function dispatchAnnouncementPush(env, firestore, announcement, deps = {}) {
+    const startedAt = nowIso();
+    await firestore
+        .setDocument(`system_announcements/${announcement.id}`, {
+        pushStatus: 'sending',
+        lastPushAttemptAt: startedAt,
+        updatedAt: announcement.updatedAt || startedAt,
+    })
+        .catch(() => undefined);
+    const matched = await resolveMatchedInstitutes(firestore, announcement.targetType, announcement.targetInstituteIds, announcement.targetPlanIds, announcement.expiringWithinDays);
+    const recipientBatch = matched.slice(0, MAX_PUSH_RECIPIENTS);
+    const tokenGroups = await Promise.all(recipientBatch.map(async (ctx) => resolveInstituteFcmTokens(firestore, ctx)));
+    const tokens = Array.from(new Set(tokenGroups.flat()));
+    let result;
+    if (matched.length === 0) {
+        result = {
+            pushStatus: 'skipped',
+            pushSentAt: null,
+            pushRecipients: 0,
+            pushDeviceCount: 0,
+            pushDelivered: 0,
+            pushFailed: 0,
+            lastPushError: 'No institutes matched this audience.',
+        };
+    }
+    else if (tokens.length === 0) {
+        result = {
+            pushStatus: 'skipped',
+            pushSentAt: null,
+            pushRecipients: matched.length,
+            pushDeviceCount: 0,
+            pushDelivered: 0,
+            pushFailed: 0,
+            lastPushError: 'No FCM device tokens registered for the matched institutes.',
+        };
+    }
+    else {
+        const payload = {
+            title: announcement.title,
+            body: announcement.message,
+            channelId: 'subscription_alerts',
+            priority: announcement.priority === 'high' ? 'high' : 'normal',
+            clickAction: 'FLUTTER_NOTIFICATION_CLICK',
+            data: {
+                type: 'announcement',
+                announcementId: announcement.id,
+                announcementType: announcement.type,
+                priority: announcement.priority,
+                targetType: announcement.targetType,
+                deliveryChannel: announcement.deliveryChannel,
+                startsAt: announcement.startsAt || '',
+                endsAt: announcement.endsAt || '',
+            },
+        };
+        let sent = 0;
+        let failed = 0;
+        if (deps.send) {
+            for (const token of tokens) {
+                const ok = await deps.send(env, { ...payload, token }).catch(() => false);
+                if (ok)
+                    sent++;
+                else
+                    failed++;
+            }
+        }
+        else {
+            const batch = await sendFcmNotifications(env, tokens, payload);
+            sent = batch.sent;
+            failed = batch.failed;
+        }
+        result = {
+            pushStatus: sent > 0 ? (failed > 0 ? 'partial' : 'sent') : 'failed',
+            pushSentAt: sent > 0 ? nowIso() : null,
+            pushRecipients: matched.length,
+            pushDeviceCount: tokens.length,
+            pushDelivered: sent,
+            pushFailed: failed,
+            lastPushError: failed > 0
+                ? `${failed} of ${tokens.length} device push deliveries failed.`
+                : null,
+        };
+    }
+    await firestore
+        .setDocument(`system_announcements/${announcement.id}`, {
+        ...result,
+        updatedAt: announcement.updatedAt || startedAt,
+    })
+        .catch(() => undefined);
+    await firestore
+        .setDocument(`subscription_audit_logs/log_${Date.now()}_annpush`, {
+        action: result.pushStatus === 'sent' || result.pushStatus === 'partial'
+            ? 'ANNOUNCEMENT_PUSH_SENT'
+            : 'ANNOUNCEMENT_PUSH_FAILED',
+        targetId: announcement.id,
+        performedBy: announcement.createdBy || 'system',
+        oldValue: announcement.pushStatus,
+        newValue: result.pushStatus,
+        reason: `${announcement.title} (${result.pushDelivered}/${result.pushDeviceCount} devices)`,
+        timestamp: nowIso(),
+    })
+        .catch(() => undefined);
+    return { ...announcement, ...result };
+}
+function isDue(startsAt, nowMs = Date.now()) {
+    if (!startsAt)
+        return true;
+    const parsed = Date.parse(startsAt);
+    return !Number.isFinite(parsed) || parsed <= nowMs;
+}
+async function saveAnnouncement(firestore, input, adminUid, env, deps = {}) {
     const rawTitle = typeof input.title === 'string' ? sanitizeText(input.title) : '';
     const rawMessage = typeof input.message === 'string' ? sanitizeText(input.message) : '';
     if (!rawTitle || rawTitle.length > 140) {
@@ -2518,7 +3369,7 @@ async function saveAnnouncement(firestore, input, adminUid) {
     if (!VALID_PRIORITIES.has(priority)) {
         throw new AppError('Invalid announcement priority', 400, 'INVALID_INPUT');
     }
-    const status = (typeof input.status === 'string' ? input.status.trim() : 'draft');
+    let status = (typeof input.status === 'string' ? input.status.trim() : 'draft');
     if (!VALID_STATUSES.has(status)) {
         throw new AppError('Invalid announcement status', 400, 'INVALID_INPUT');
     }
@@ -2548,6 +3399,9 @@ async function saveAnnouncement(firestore, input, adminUid) {
     if (startsAt && endsAt && Date.parse(endsAt) <= Date.parse(startsAt)) {
         throw new AppError('endsAt must be after startsAt', 400, 'INVALID_DATE_RANGE');
     }
+    if (status === 'scheduled' && !startsAt) {
+        throw new AppError('startsAt is required for scheduled announcements', 400, 'INVALID_DATE_RANGE');
+    }
     const id = typeof input.id === 'string' && input.id.trim().length > 0
         ? input.id.trim()
         : `ann_${Date.now()}`;
@@ -2557,7 +3411,52 @@ async function saveAnnouncement(firestore, input, adminUid) {
     }
     const isActive = input.isActive !== false;
     const dismissible = input.dismissible !== false;
+    const deliveryChannel = normalizeDeliveryChannel(input.deliveryChannel, existing?.deliveryChannel || 'in_app');
+    const expiringWithinDays = normalizeExpiringWithinDays(input.expiringWithinDays, existing?.expiringWithinDays || DEFAULT_EXPIRING_WITHIN_DAYS);
+    const resendPush = input.resendPush === true;
     const now = nowIso();
+    const nowMs = Date.parse(now);
+    // A scheduled announcement whose window has already opened is published now.
+    if (status === 'scheduled' && isDue(startsAt, nowMs)) {
+        status = 'published';
+    }
+    const pushRequested = includesPush(deliveryChannel);
+    const publishable = status === 'published' && isActive;
+    const pushable = (status === 'published' || status === 'scheduled') && isActive;
+    const pushDue = publishable && isDue(startsAt, nowMs);
+    let pushStatus = existing?.pushStatus || 'not_requested';
+    let pushSentAt = existing?.pushSentAt || null;
+    let pushRecipients = existing?.pushRecipients || 0;
+    let pushDeviceCount = existing?.pushDeviceCount || 0;
+    let pushDelivered = existing?.pushDelivered || 0;
+    let pushFailed = existing?.pushFailed || 0;
+    let lastPushError = existing?.lastPushError || null;
+    if (resendPush) {
+        pushStatus = 'pending';
+        pushSentAt = null;
+        pushRecipients = 0;
+        pushDeviceCount = 0;
+        pushDelivered = 0;
+        pushFailed = 0;
+        lastPushError = null;
+    }
+    else if (!pushRequested || !pushable) {
+        pushStatus = 'not_requested';
+        pushSentAt = null;
+        pushRecipients = 0;
+        pushDeviceCount = 0;
+        pushDelivered = 0;
+        pushFailed = 0;
+        lastPushError = null;
+    }
+    else if (pushDue) {
+        if (existing?.pushStatus !== 'sent' && existing?.pushStatus !== 'partial') {
+            pushStatus = 'pending';
+        }
+    }
+    else {
+        pushStatus = 'pending';
+    }
     const record = {
         id,
         title: rawTitle,
@@ -2572,13 +3471,21 @@ async function saveAnnouncement(firestore, input, adminUid) {
         dismissible,
         startsAt,
         endsAt,
-        deliveryChannel: 'in_app',
+        deliveryChannel,
+        expiringWithinDays,
         createdBy: existing?.createdBy || adminUid,
         createdAt: existing?.createdAt || now,
         updatedAt: now,
         publishedAt: status === 'published'
             ? existing?.publishedAt || now
             : existing?.publishedAt || null,
+        pushStatus,
+        pushSentAt,
+        pushRecipients,
+        pushDeviceCount,
+        pushDelivered,
+        pushFailed,
+        lastPushError,
     };
     await firestore.setDocument(`system_announcements/${id}`, record);
     await firestore.setDocument(`subscription_audit_logs/log_${Date.now()}_ann`, {
@@ -2596,7 +3503,87 @@ async function saveAnnouncement(firestore, input, adminUid) {
         reason: rawTitle,
         timestamp: now,
     });
+    if (env && pushRequested && pushDue && record.pushStatus === 'pending') {
+        try {
+            return await dispatchAnnouncementPush(env, firestore, record, deps);
+        }
+        catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            const failure = {
+                pushStatus: 'failed',
+                lastPushError: message,
+            };
+            await firestore
+                .setDocument(`system_announcements/${id}`, failure)
+                .catch(() => undefined);
+            return { ...record, ...failure };
+        }
+    }
     return record;
+}
+/**
+ * Cron-safe processor for scheduled announcements. Publishes announcements
+ * whose start window has opened and sends any pending FCM push delivery once.
+ */
+async function processDueAnnouncements(env, firestore, deps = {}) {
+    const announcements = await listAnnouncements(firestore, 1000);
+    const nowMs = Date.now();
+    let processed = 0;
+    let published = 0;
+    let pushed = 0;
+    let failed = 0;
+    let expired = 0;
+    for (const ann of announcements) {
+        processed++;
+        if (ann.status === 'draft' || ann.status === 'cancelled' || ann.status === 'expired')
+            continue;
+        if (ann.endsAt && Number.isFinite(Date.parse(ann.endsAt)) && Date.parse(ann.endsAt) <= nowMs) {
+            await firestore
+                .setDocument(`system_announcements/${ann.id}`, {
+                status: 'expired',
+                updatedAt: nowIso(),
+            })
+                .catch(() => undefined);
+            expired++;
+            continue;
+        }
+        if (!isDue(ann.startsAt, nowMs))
+            continue;
+        let current = ann;
+        if (current.status === 'scheduled') {
+            current = {
+                ...current,
+                status: 'published',
+                publishedAt: current.publishedAt || nowIso(),
+                updatedAt: nowIso(),
+            };
+            await firestore
+                .setDocument(`system_announcements/${current.id}`, {
+                status: 'published',
+                publishedAt: current.publishedAt,
+                updatedAt: current.updatedAt,
+            })
+                .catch(() => undefined);
+            published++;
+        }
+        const shouldPush = current.isActive &&
+            includesPush(current.deliveryChannel) &&
+            (current.pushStatus === 'pending' || current.pushStatus === 'sending');
+        if (shouldPush) {
+            try {
+                const result = await dispatchAnnouncementPush(env, firestore, current, deps);
+                if (result.pushStatus === 'sent' || result.pushStatus === 'partial')
+                    pushed++;
+                else
+                    failed++;
+            }
+            catch (err) {
+                console.error('Announcement push processing failed:', err);
+                failed++;
+            }
+        }
+    }
+    return { processed, published, pushed, failed, expired };
 }
 async function deleteAnnouncement(firestore, id, adminUid) {
     const existing = await firestore
@@ -5200,6 +6187,67 @@ async function handlePublicAppConfig(request, firestore, origin = null) {
     }, 200, origin);
 }
 
+// === src/routes/auth-routes.ts ===
+async function tryOptionalFirebaseUser(request, env) {
+    const authHeader = request.headers.get('Authorization');
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        return null;
+    }
+    const token = authHeader.substring(7).trim();
+    if (!token)
+        return null;
+    try {
+        const user = await verifyFirebaseIdToken(token, env.FIREBASE_PROJECT_ID, env);
+        return { uid: user.uid, email: user.email };
+    }
+    catch {
+        return null;
+    }
+}
+async function handleSendOtp(request, env, firestore, allowOrigin) {
+    const body = await parseJsonBody(request);
+    const authUser = await tryOptionalFirebaseUser(request, env);
+    const email = (body.email || authUser?.email || '').trim();
+    const otpService = new OtpService(env, firestore);
+    const result = await otpService.sendOtp({
+        email,
+        purpose: body.purpose,
+        userId: authUser?.uid || null,
+    });
+    return jsonResponse({ success: true, data: result }, 200, allowOrigin);
+}
+async function handleVerifyOtp(request, env, firestore, allowOrigin) {
+    const body = await parseJsonBody(request);
+    const authUser = await tryOptionalFirebaseUser(request, env);
+    const email = (body.email || authUser?.email || '').trim();
+    const otpService = new OtpService(env, firestore);
+    const result = await otpService.verifyOtp({
+        email,
+        otp: body.otp || '',
+        purpose: body.purpose,
+    });
+    return jsonResponse({ success: true, data: result }, 200, allowOrigin);
+}
+async function handleLoginNotify(request, env, firestore, allowOrigin) {
+    const authHeader = request.headers.get('Authorization');
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        throw new UnauthorizedError('Missing or malformed Authorization header');
+    }
+    const token = authHeader.substring(7).trim();
+    const user = await verifyFirebaseIdToken(token, env.FIREBASE_PROJECT_ID, env);
+    const body = await parseJsonBody(request).catch(() => ({}));
+    const email = (user.email || '').trim();
+    const ipAddress = request.headers.get('CF-Connecting-IP') || undefined;
+    const otpService = new OtpService(env, firestore);
+    const result = await otpService.sendLoginNotification({
+        email,
+        method: body.method,
+        deviceInfo: body.deviceInfo,
+        ipAddress,
+    });
+    return jsonResponse({ success: true, data: result }, 200, allowOrigin);
+}
+
 // === src/routes/subscription-routes.ts ===
 async function authenticateRequest(request, env, clientSuppliedInstituteId) {
     const authHeader = request.headers.get('Authorization');
@@ -5778,7 +6826,7 @@ async function handleAdminListAnnouncements(request, env, firestore, origin = nu
 async function handleAdminSaveAnnouncement(request, env, firestore, origin = null) {
     const admin = await authenticateAdmin(request, env, firestore);
     const body = await parseJsonBody(request);
-    const announcement = await saveAnnouncement(firestore, body, admin.uid);
+    const announcement = await saveAnnouncement(firestore, body, admin.uid, env);
     return jsonResponse({ success: true, announcement, message: 'Announcement saved.' }, 200, origin);
 }
 async function handleAdminPreviewAnnouncement(request, env, firestore, origin = null) {
@@ -5839,7 +6887,13 @@ export default {
         }
         // 4. Category-specific rate limiting
         let rateLimitResult;
-        if (path.startsWith('/admin/')) {
+        if (path.startsWith('/auth/otp/')) {
+            rateLimitResult = await createRateLimiter(env, 'otp')(request, rateLimitKeys.byIp);
+        }
+        else if (path.startsWith('/auth/')) {
+            rateLimitResult = await createRateLimiter(env, 'auth')(request, rateLimitKeys.byIp);
+        }
+        else if (path.startsWith('/admin/')) {
             rateLimitResult = await createRateLimiter(env, 'admin')(request, rateLimitKeys.byUserId);
         }
         else if (path === '/subscription/webhook') {
@@ -5886,6 +6940,16 @@ export default {
             }
             if (path === '/app/config' && method === 'GET') {
                 return await handlePublicAppConfig(request, firestore, allowOrigin);
+            }
+            // Auth OTP & Login Notification routes
+            if (path === '/auth/otp/send' && method === 'POST') {
+                return await handleSendOtp(request, env, firestore, allowOrigin);
+            }
+            if (path === '/auth/otp/verify' && method === 'POST') {
+                return await handleVerifyOtp(request, env, firestore, allowOrigin);
+            }
+            if (path === '/auth/login-notify' && method === 'POST') {
+                return await handleLoginNotify(request, env, firestore, allowOrigin);
             }
             // Subscription authenticated routes
             if (path === '/subscription/status' && method === 'GET') {
@@ -6086,6 +7150,13 @@ export default {
             .catch((err) => {
             console.error('[Cron Trigger Error] Failed hourly processing:', err);
         }));
+        ctx.waitUntil(processDueAnnouncements(env, firestore)
+            .then((result) => {
+            console.log(`[Cron Trigger] Announcements complete. Processed: ${result.processed}, Published: ${result.published}, Pushed: ${result.pushed}, Failed: ${result.failed}, Expired: ${result.expired}`);
+        })
+            .catch((err) => {
+            console.error('[Cron Trigger Error] Failed announcement processing:', err);
+        }));
     },
 };
-export { SubscriptionService, TrialService, BackupQuotaService, PaymentService, ExpiryService, AdminService, AnalyticsService, FirestoreClient, SUBSCRIPTION_PLANS, SCREEN_KEYS, FEATURE_KEYS, CANONICAL_FEATURES, isKnownFeatureId, resolveEffectiveEntitlements, updateGlobalFeatureOverrides, handleAdminUpdateFeatures, handleAdminUpdateInstituteRestrictions, handleAdminRevalidateLicense, resolveAppConfig, updateAppConfig, listAnnouncements, listActiveAnnouncementsForInstitute, previewAnnouncementAudience, saveAnnouncement, deleteAnnouncement, normalizePlanDef, sanitizePlanPayload, createDynamicPlan, updateDynamicPlan, setDynamicPlanStatus, deleteOrArchiveDynamicPlan, DEFAULT_TRIAL_DAYS, timingSafeEqualBytes, timingSafeEqualStrings, hexToBytes, verifySignatureConstantTime, rateLimitKeys, };
+export { SubscriptionService, TrialService, BackupQuotaService, PaymentService, ExpiryService, AdminService, AnalyticsService, FirestoreClient, SUBSCRIPTION_PLANS, SCREEN_KEYS, FEATURE_KEYS, CANONICAL_FEATURES, isKnownFeatureId, resolveEffectiveEntitlements, updateGlobalFeatureOverrides, handleAdminUpdateFeatures, handleAdminUpdateInstituteRestrictions, handleAdminRevalidateLicense, resolveAppConfig, updateAppConfig, listAnnouncements, listActiveAnnouncementsForInstitute, previewAnnouncementAudience, processDueAnnouncements, saveAnnouncement, deleteAnnouncement, normalizePlanDef, sanitizePlanPayload, createDynamicPlan, updateDynamicPlan, setDynamicPlanStatus, deleteOrArchiveDynamicPlan, DEFAULT_TRIAL_DAYS, timingSafeEqualBytes, timingSafeEqualStrings, hexToBytes, verifySignatureConstantTime, rateLimitKeys, EmailService, buildOtpEmailTemplate, buildLoginNotificationTemplate, sanitizeHeaderValue, dotStuffSmtpBody, OtpService, OTP_EXPIRY_MS, OTP_RATE_LIMIT_WINDOW_MS, OTP_MAX_ATTEMPTS, generateNumericOtp, hashOtp, };
