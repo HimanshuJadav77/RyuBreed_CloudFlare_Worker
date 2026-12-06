@@ -2,6 +2,7 @@ import { Env } from '../config';
 import { FirestoreClient } from '../firebase/firestore';
 import { AppError } from '../utils/errors';
 import { timingSafeEqualStrings } from '../subscription/payment-service';
+import { getGoogleOAuthToken } from '../firebase/oauth';
 import {
   EmailService,
   buildLoginNotificationTemplate,
@@ -159,17 +160,18 @@ export class OtpService {
     const expiresAt = new Date(expiresAtMs).toISOString();
 
     // 2. Invalidate prior unused OTPs for the same email + purpose.
+    // Single-field query avoids requiring a Firestore composite index.
     const existing = await this.firestore.runQuery(
       'email_otps',
-      [
-        { field: 'email', op: 'EQUAL', value: email },
-        { field: 'isUsed', op: 'EQUAL', value: false },
-      ],
-      20
+      [{ field: 'email', op: 'EQUAL', value: email }],
+      50
     );
 
     const priorSamePurpose = existing.filter(
-      (doc) => String(doc.purpose || '') === purpose && typeof doc.id === 'string'
+      (doc) =>
+        doc.isUsed === false &&
+        String(doc.purpose || '') === purpose &&
+        typeof doc.id === 'string'
     );
 
     if (priorSamePurpose.length > 0) {
@@ -219,6 +221,7 @@ export class OtpService {
     email: string;
     otp: string;
     purpose?: string;
+    userId?: string | null;
   }): Promise<{
     verified: boolean;
     email: string;
@@ -239,15 +242,12 @@ export class OtpService {
 
     const records = await this.firestore.runQuery(
       'email_otps',
-      [
-        { field: 'email', op: 'EQUAL', value: email },
-        { field: 'isUsed', op: 'EQUAL', value: false },
-      ],
-      20
+      [{ field: 'email', op: 'EQUAL', value: email }],
+      50
     );
 
     const candidates = records
-      .filter((doc) => String(doc.purpose || '') === purpose)
+      .filter((doc) => doc.isUsed === false && String(doc.purpose || '') === purpose)
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
 
     if (candidates.length === 0) {
@@ -322,13 +322,19 @@ export class OtpService {
       });
     }
 
-    if (purpose === 'email_verification' && typeof latest.userId === 'string' && latest.userId) {
+    const targetUid =
+      typeof latest.userId === 'string' && latest.userId
+        ? latest.userId
+        : params.userId || null;
+
+    if (purpose === 'email_verification' && targetUid) {
       await this.firestore
-        .setDocument(`institutes/${latest.userId}`, {
+        .setDocument(`institutes/${targetUid}`, {
           emailOtpVerifiedAt: nowIso,
           updatedAt: nowIso,
         })
         .catch(() => null);
+      await this.markFirebaseEmailVerified(targetUid, this.env);
     }
 
     return {
@@ -337,6 +343,62 @@ export class OtpService {
       purpose,
       verifiedAt: nowIso,
     };
+  }
+
+  /**
+   * Mark the Firebase Auth user as emailVerified=true via the Identity Toolkit
+   * Auth Admin REST API using a Google OAuth2 service account token.
+   * Best-effort: if Firebase credentials (FIREBASE_CLIENT_EMAIL,
+   * FIREBASE_PRIVATE_KEY) are unconfigured, logs a warning and returns silently
+   * (useful for unit tests that don't have real Firebase creds).
+   */
+  async markFirebaseEmailVerified(uid: string, env: Env): Promise<void> {
+    // Best-effort: if service account credentials are missing, skip silently.
+    if (!env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY) {
+      console.warn(
+        `[OtpService] markFirebaseEmailVerified skipped: missing FIREBASE_CLIENT_EMAIL or FIREBASE_PRIVATE_KEY env vars`
+      );
+      return;
+    }
+    try {
+      const accessToken = await getGoogleOAuthToken(env, [
+        'https://www.googleapis.com/auth/identitytoolkit',
+      ]);
+      const projectId = (env.FIREBASE_PROJECT_ID || '').trim();
+      const updateUrl = projectId
+        ? `https://identitytoolkit.googleapis.com/v1/projects/${projectId}/accounts:update`
+        : 'https://identitytoolkit.googleapis.com/v1/accounts:update';
+      const res = await fetch(updateUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          localId: uid,
+          emailVerified: true,
+        }),
+      });
+      if (!res.ok) {
+        const errorBody = await res.text();
+        console.warn(
+          `[OtpService] markFirebaseEmailVerified failed for uid=${uid}: HTTP ${res.status} ${errorBody}`
+        );
+        // Non-fatal: we don't want OTP verification to fail just because
+        // the Firebase update couldn't complete. The OTP itself was verified
+        // successfully on our side.
+      } else {
+        console.info(
+          `[OtpService] markFirebaseEmailVerified succeeded for uid=${uid}`
+        );
+      }
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : 'Unknown error';
+      console.warn(
+        `[OtpService] markFirebaseEmailVerified exception for uid=${uid}: ${message}`
+      );
+    }
   }
 
   /**

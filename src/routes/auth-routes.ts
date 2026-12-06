@@ -56,6 +56,7 @@ export async function handleVerifyOtp(
     email,
     otp: body.otp || '',
     purpose: body.purpose,
+    userId: authUser?.uid || null,
   });
 
   return jsonResponse({ success: true, data: result }, 200, allowOrigin);

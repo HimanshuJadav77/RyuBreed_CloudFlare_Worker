@@ -1514,7 +1514,8 @@ class EmailService {
             await writeCmd('DATA');
             await expectCode([354], 'DATA');
             const boundary = `ryubreed_${crypto.randomUUID().replace(/-/g, '')}`;
-            const messageId = `<${crypto.randomUUID()}@ryubreed.com>`;
+            const senderDomain = senderEnvelope.split('@')[1] || 'gmail.com';
+            const messageId = `<${crypto.randomUUID()}@${senderDomain}>`;
             const mimeMessage = [
                 `From: ${fromHeader}`,
                 `To: <${recipient}>`,
@@ -1659,11 +1660,11 @@ class OtpService {
         const expiresAtMs = nowMs + OTP_EXPIRY_MS;
         const expiresAt = new Date(expiresAtMs).toISOString();
         // 2. Invalidate prior unused OTPs for the same email + purpose.
-        const existing = await this.firestore.runQuery('email_otps', [
-            { field: 'email', op: 'EQUAL', value: email },
-            { field: 'isUsed', op: 'EQUAL', value: false },
-        ], 20);
-        const priorSamePurpose = existing.filter((doc) => String(doc.purpose || '') === purpose && typeof doc.id === 'string');
+        // Single-field query avoids requiring a Firestore composite index.
+        const existing = await this.firestore.runQuery('email_otps', [{ field: 'email', op: 'EQUAL', value: email }], 50);
+        const priorSamePurpose = existing.filter((doc) => doc.isUsed === false &&
+            String(doc.purpose || '') === purpose &&
+            typeof doc.id === 'string');
         if (priorSamePurpose.length > 0) {
             await Promise.all(priorSamePurpose.map((doc) => this.firestore.setDocument(`email_otps/${String(doc.id)}`, {
                 isUsed: true,
@@ -1705,12 +1706,9 @@ class OtpService {
         if (!/^\d{6}$/.test(otp)) {
             throw new AppError('OTP must be a 6-digit numeric code', 400, 'INVALID_OTP_FORMAT');
         }
-        const records = await this.firestore.runQuery('email_otps', [
-            { field: 'email', op: 'EQUAL', value: email },
-            { field: 'isUsed', op: 'EQUAL', value: false },
-        ], 20);
+        const records = await this.firestore.runQuery('email_otps', [{ field: 'email', op: 'EQUAL', value: email }], 50);
         const candidates = records
-            .filter((doc) => String(doc.purpose || '') === purpose)
+            .filter((doc) => doc.isUsed === false && String(doc.purpose || '') === purpose)
             .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
         if (candidates.length === 0) {
             throw new AppError('No active OTP found. Please request a new code.', 400, 'OTP_NOT_FOUND');
@@ -1762,13 +1760,17 @@ class OtpService {
                 verifiedAt: nowIso,
             });
         }
-        if (purpose === 'email_verification' && typeof latest.userId === 'string' && latest.userId) {
+        const targetUid = typeof latest.userId === 'string' && latest.userId
+            ? latest.userId
+            : params.userId || null;
+        if (purpose === 'email_verification' && targetUid) {
             await this.firestore
-                .setDocument(`institutes/${latest.userId}`, {
+                .setDocument(`institutes/${targetUid}`, {
                 emailOtpVerifiedAt: nowIso,
                 updatedAt: nowIso,
             })
                 .catch(() => null);
+            await this.markFirebaseEmailVerified(targetUid, this.env);
         }
         return {
             verified: true,
@@ -1776,6 +1778,54 @@ class OtpService {
             purpose,
             verifiedAt: nowIso,
         };
+    }
+    /**
+     * Mark the Firebase Auth user as emailVerified=true via the Identity Toolkit
+     * Auth Admin REST API using a Google OAuth2 service account token.
+     * Best-effort: if Firebase credentials (FIREBASE_CLIENT_EMAIL,
+     * FIREBASE_PRIVATE_KEY) are unconfigured, logs a warning and returns silently
+     * (useful for unit tests that don't have real Firebase creds).
+     */
+    async markFirebaseEmailVerified(uid, env) {
+        // Best-effort: if service account credentials are missing, skip silently.
+        if (!env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY) {
+            console.warn(`[OtpService] markFirebaseEmailVerified skipped: missing FIREBASE_CLIENT_EMAIL or FIREBASE_PRIVATE_KEY env vars`);
+            return;
+        }
+        try {
+            const accessToken = await getGoogleOAuthToken(env, [
+                'https://www.googleapis.com/auth/identitytoolkit',
+            ]);
+            const projectId = (env.FIREBASE_PROJECT_ID || '').trim();
+            const updateUrl = projectId
+                ? `https://identitytoolkit.googleapis.com/v1/projects/${projectId}/accounts:update`
+                : 'https://identitytoolkit.googleapis.com/v1/accounts:update';
+            const res = await fetch(updateUrl, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${accessToken}`,
+                },
+                body: JSON.stringify({
+                    localId: uid,
+                    emailVerified: true,
+                }),
+            });
+            if (!res.ok) {
+                const errorBody = await res.text();
+                console.warn(`[OtpService] markFirebaseEmailVerified failed for uid=${uid}: HTTP ${res.status} ${errorBody}`);
+                // Non-fatal: we don't want OTP verification to fail just because
+                // the Firebase update couldn't complete. The OTP itself was verified
+                // successfully on our side.
+            }
+            else {
+                console.info(`[OtpService] markFirebaseEmailVerified succeeded for uid=${uid}`);
+            }
+        }
+        catch (err) {
+            const message = err instanceof Error ? err.message : 'Unknown error';
+            console.warn(`[OtpService] markFirebaseEmailVerified exception for uid=${uid}: ${message}`);
+        }
     }
     /**
      * Best-effort login notification email. Never throws so email delivery issues
@@ -3816,6 +3866,27 @@ class SubscriptionService {
                 cancelledAt = typeof sub.cancelledAt === 'string' ? sub.cancelledAt : null;
                 if (sub.planSnapshot && typeof sub.planSnapshot === 'object') {
                     storedPlanSnapshot = normalizePlanDef(sub.planSnapshot);
+                }
+            }
+        }
+        // Fallback: if activeSubscriptionId is missing or non-active (not revoked), check subscriptions collection
+        if ((!endAt || (status !== 'active' && status !== 'revoked')) &&
+            status !== 'revoked' &&
+            typeof this.firestore.runQuery === 'function') {
+            const instSubs = await this.firestore
+                .runQuery('subscriptions', [{ field: 'instituteId', op: 'EQUAL', value: instituteId }], 20)
+                .catch(() => []);
+            const activeSub = instSubs
+                .filter((s) => String(s.status || '').toLowerCase() === 'active' && s.endAt && !isPast(new Date(String(s.endAt))))
+                .sort((a, b) => String(b.endAt || '').localeCompare(String(a.endAt || '')))[0];
+            if (activeSub) {
+                planId = String(activeSub.planId || planId || '');
+                status = 'active';
+                startAt = activeSub.startAt ? String(activeSub.startAt) : startAt;
+                endAt = activeSub.endAt ? String(activeSub.endAt) : endAt;
+                licenseKey = activeSub.licenseKey ? String(activeSub.licenseKey) : licenseKey;
+                if (activeSub.planSnapshot && typeof activeSub.planSnapshot === 'object') {
+                    storedPlanSnapshot = normalizePlanDef(activeSub.planSnapshot);
                 }
             }
         }
@@ -6225,6 +6296,7 @@ async function handleVerifyOtp(request, env, firestore, allowOrigin) {
         email,
         otp: body.otp || '',
         purpose: body.purpose,
+        userId: authUser?.uid || null,
     });
     return jsonResponse({ success: true, data: result }, 200, allowOrigin);
 }

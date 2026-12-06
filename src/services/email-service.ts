@@ -345,7 +345,8 @@ export class EmailService {
       await expectCode([354], 'DATA');
 
       const boundary = `ryubreed_${crypto.randomUUID().replace(/-/g, '')}`;
-      const messageId = `<${crypto.randomUUID()}@ryubreed.com>`;
+      const senderDomain = senderEnvelope.split('@')[1] || 'gmail.com';
+      const messageId = `<${crypto.randomUUID()}@${senderDomain}>`;
       const mimeMessage = [
         `From: ${fromHeader}`,
         `To: <${recipient}>`,

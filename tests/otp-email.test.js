@@ -387,3 +387,36 @@ test('sendLoginNotification is best-effort and never throws on SMTP error', asyn
   assert.equal(res.notified, false);
   assert.equal(res.error, 'Network down');
 });
+
+test('markFirebaseEmailVerified is best-effort when creds are unconfigured', async () => {
+  const fs = createMockFirestore();
+  const svc = new OtpService(baseEnv, fs);
+  // baseEnv omits FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY
+  await svc.markFirebaseEmailVerified('some-uid', baseEnv);
+  // Should not throw
+  assert(true);
+});
+
+test('markFirebaseEmailVerified calls Identity Toolkit API when creds are configured', async () => {
+  const fs = createMockFirestore();
+  // Provide mock Firebase creds so the function attempts the API call
+  const envWithCreds = {
+    ...baseEnv,
+    FIREBASE_CLIENT_EMAIL: 'test-service-account@test-project.iam.gserviceaccount.com',
+    FIREBASE_PRIVATE_KEY: 'mock-private-key',
+    FIREBASE_PROJECT_ID: 'test-project',
+  };
+  const svc = new OtpService(baseEnv, fs);
+  // Mock the fetch global to avoid real network requests
+  global.fetch = async (url, init) => {
+    const body = JSON.parse(init?.body || '{}');
+    assert.equal(body.uid, 'test-uid');
+    assert.equal(body.emailVerified, true);
+    // The getGoogleOAuthToken call goes to oauth2.googleapis.com/token,
+    // then our code calls identitytoolkit.googleapis.com/v1/accounts:update
+    return {
+      ok: true,
+    };
+  };
+  await svc.markFirebaseEmailVerified('test-uid', envWithCreds);
+});

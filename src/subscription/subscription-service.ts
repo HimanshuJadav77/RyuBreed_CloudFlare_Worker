@@ -170,6 +170,34 @@ export class SubscriptionService {
       }
     }
 
+    // Fallback: if activeSubscriptionId is missing or non-active (not revoked), check subscriptions collection
+    if (
+      (!endAt || (status !== 'active' && status !== 'revoked')) &&
+      status !== 'revoked' &&
+      typeof this.firestore.runQuery === 'function'
+    ) {
+      const instSubs = await this.firestore
+        .runQuery(
+          'subscriptions',
+          [{ field: 'instituteId', op: 'EQUAL', value: instituteId }],
+          20
+        )
+        .catch(() => []);
+      const activeSub = instSubs
+        .filter((s) => String(s.status || '').toLowerCase() === 'active' && s.endAt && !isPast(new Date(String(s.endAt))))
+        .sort((a, b) => String(b.endAt || '').localeCompare(String(a.endAt || '')))[0];
+      if (activeSub) {
+        planId = String(activeSub.planId || planId || '');
+        status = 'active';
+        startAt = activeSub.startAt ? String(activeSub.startAt) : startAt;
+        endAt = activeSub.endAt ? String(activeSub.endAt) : endAt;
+        licenseKey = activeSub.licenseKey ? String(activeSub.licenseKey) : licenseKey;
+        if (activeSub.planSnapshot && typeof activeSub.planSnapshot === 'object') {
+          storedPlanSnapshot = normalizePlanDef(activeSub.planSnapshot as Record<string, unknown>);
+        }
+      }
+    }
+
     // Fallback: Check current license doc if sub doc did not supply valid dates/plan
     if (!endAt || !planId) {
       const currentLicense = await this.firestore
