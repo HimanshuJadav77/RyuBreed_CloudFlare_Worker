@@ -561,6 +561,7 @@ const rateLimitKeys = {
 };
 
 // === src/firebase/oauth.ts ===
+const CACHE_MAX_SIZE = 100;
 const accessTokenCache = new Map();
 const privateKeyCache = new Map();
 const DEFAULT_GOOGLE_SCOPES = [
@@ -579,6 +580,10 @@ function stringToBase64Url(str) {
     return base64UrlEncode(new TextEncoder().encode(str));
 }
 function pemToBinary(pem) {
+    // Reject PKCS#1 (-----BEGIN RSA PRIVATE KEY-----) - only PKCS#8 supported
+    if (pem.includes('BEGIN RSA PRIVATE KEY')) {
+        throw new AppError('PKCS#1 private keys are not supported. Please convert to PKCS#8 format using: openssl pkcs8 -topk8 -inform PEM -outform PEM -nocrypt -in key.pem -out key_pkcs8.pem', 500, 'INVALID_CREDENTIALS');
+    }
     const cleanPem = pem
         .replace(/-----BEGIN PRIVATE KEY-----/g, '')
         .replace(/-----END PRIVATE KEY-----/g, '')
@@ -601,6 +606,11 @@ async function getPrivateKey(pem) {
             name: 'RSASSA-PKCS1-v1_5',
             hash: 'SHA-256',
         }, false, ['sign']);
+        // Enforce 100-entry cap: evict oldest on insert
+        if (privateKeyCache.size >= CACHE_MAX_SIZE) {
+            const firstKey = privateKeyCache.keys().next().value;
+            privateKeyCache.delete(firstKey);
+        }
         privateKeyCache.set(pem, key);
         return key;
     }
@@ -649,6 +659,11 @@ async function getGoogleOAuthToken(env, scopes = DEFAULT_GOOGLE_SCOPES) {
         throw new AppError('Failed to obtain Google OAuth access token', 500, 'OAUTH_FAILED');
     }
     const tokenData = (await tokenRes.json());
+    // Enforce 100-entry cap: evict oldest on insert
+    if (accessTokenCache.size >= CACHE_MAX_SIZE) {
+        const firstKey = accessTokenCache.keys().next().value;
+        accessTokenCache.delete(firstKey);
+    }
     accessTokenCache.set(cacheKey, {
         token: tokenData.access_token,
         expiresAt: now + (tokenData.expires_in - 120) * 1000,
@@ -689,18 +704,29 @@ async function sendFcmNotificationDetailed(env, payload) {
     try {
         const accessToken = await getGoogleOAuthToken(env);
         const url = `https://fcm.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/messages:send`;
-        const res = await fetch(url, {
+        const bodyStr = JSON.stringify(buildFcmMessage(payload));
+        let res = await fetch(url, {
             method: 'POST',
             headers: {
                 Authorization: `Bearer ${accessToken}`,
                 'Content-Type': 'application/json',
             },
-            body: JSON.stringify(buildFcmMessage(payload)),
+            body: bodyStr,
         });
+        if (!res.ok && (res.status === 429 || res.status >= 500)) {
+            res = await fetch(url, {
+                method: 'POST',
+                headers: {
+                    Authorization: `Bearer ${accessToken}`,
+                    'Content-Type': 'application/json',
+                },
+                body: bodyStr,
+            });
+        }
         if (!res.ok) {
             const err = await res.text();
             console.warn(`FCM send warning (${res.status}):`, err);
-            return { token: payload.token, success: false, error: `FCM_${res.status}` };
+            return { token: payload.token, success: false, error: `FCM_${res.status}: ${err.slice(0, 140)}` };
         }
         return { token: payload.token, success: true };
     }
@@ -1766,9 +1792,9 @@ class OtpService {
         if (purpose === 'email_verification' && targetUid) {
             await this.firestore
                 .setDocument(`institutes/${targetUid}`, {
-                emailOtpVerifiedAt: nowIso,
-                updatedAt: nowIso,
-            })
+                    emailOtpVerifiedAt: nowIso,
+                    updatedAt: nowIso,
+                })
                 .catch(() => null);
             await this.markFirebaseEmailVerified(targetUid, this.env);
         }
@@ -1951,11 +1977,8 @@ function normalizePlanDef(raw, index = 0) {
         maxStudents: normalizeQuotaNum(rawQuotas.maxStudents ?? raw.maxStudents, defaults.quotas.maxStudents),
         maxBatches: normalizeQuotaNum(rawQuotas.maxBatches ?? raw.maxBatches, defaults.quotas.maxBatches),
         maxStaff: normalizeQuotaNum(rawQuotas.maxStaff ?? raw.maxStaff, defaults.quotas.maxStaff),
-        dailyBackupRestoreLimit: Math.max(0, normalizeQuotaNum(rawQuotas.dailyBackupRestoreLimit ?? raw.dailyBackupRestoreLimit, defaults.quotas.dailyBackupRestoreLimit)),
+        dailyBackupRestoreLimit: normalizeQuotaNum(rawQuotas.dailyBackupRestoreLimit ?? raw.dailyBackupRestoreLimit, defaults.quotas.dailyBackupRestoreLimit),
     };
-    if (quotas.dailyBackupRestoreLimit === -1) {
-        quotas.dailyBackupRestoreLimit = DEFAULT_DAILY_BACKUP_RESTORE_LIMIT;
-    }
     const rawScreenPerms = (raw.screenPermissions && typeof raw.screenPermissions === 'object'
         ? raw.screenPermissions
         : {});
@@ -2154,8 +2177,8 @@ function sanitizePlanPayload(input, existing, defaultOrder = 1) {
     }
     if (rawQuotas.dailyBackupRestoreLimit !== undefined) {
         const b = Number(rawQuotas.dailyBackupRestoreLimit);
-        if (!Number.isFinite(b) || b < 0 || b > 100) {
-            throw new AppError('dailyBackupRestoreLimit must be between 0 and 100', 400, 'INVALID_QUOTA');
+        if (!Number.isFinite(b) || (b !== -1 && (b < 0 || b > 1000))) {
+            throw new AppError('dailyBackupRestoreLimit must be -1 (unlimited) or between 0 and 1000', 400, 'INVALID_QUOTA');
         }
     }
     const now = nowIso();
@@ -2747,9 +2770,10 @@ function quotaForFeature(featureId, quotas) {
         };
     }
     if (featureId === 'cloudSync') {
+        const isUnlimited = quotas.dailyBackupRestoreLimit < 0 || quotas.dailyBackupRestoreLimit >= 999999;
         return {
             limit: quotas.dailyBackupRestoreLimit,
-            unlimited: false,
+            unlimited: isUnlimited,
         };
     }
     return undefined;
@@ -3140,7 +3164,7 @@ async function resolveMatchedInstitutes(firestore, targetType, targetInstituteId
             const sub = await resolveSubscriptionForInstitute(firestore, instituteId, inst);
             const ctx = resolveInstituteTargetContext({ ...inst, instituteId }, sub);
             if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx, expiringWithinDays, nowMs)) {
-                matched.push({ ...ctx, name: String(inst.name || instituteId) });
+                matched.push({ ...ctx, name: String(inst.name || instituteId), instDoc: inst });
             }
         }
         return matched;
@@ -3170,7 +3194,7 @@ async function resolveMatchedInstitutes(firestore, targetType, targetInstituteId
         const sub = (activeSubId ? subById.get(activeSubId) : null) || subByInst.get(iid) || null;
         const ctx = resolveInstituteTargetContext(inst, sub);
         if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx, expiringWithinDays, nowMs)) {
-            matched.push({ ...ctx, name: String(inst.name || iid) });
+            matched.push({ ...ctx, name: String(inst.name || iid), instDoc: inst });
         }
     }
     return matched;
@@ -3267,29 +3291,33 @@ function collectTokens(source, tokens) {
         }
     }
 }
-async function resolveInstituteFcmTokens(firestore, ctx) {
+async function resolveInstituteFcmTokens(firestore, ctx, { bulkMode = false } = {}) {
     const tokens = new Set();
-    const [settingsFcm, settingsNotifications, instDoc] = await Promise.all([
-        firestore
-            .getDocument(`institutes/${ctx.instituteId}/settings/fcm`)
-            .catch(() => null),
-        firestore
-            .getDocument(`institutes/${ctx.instituteId}/settings/notifications`)
-            .catch(() => null),
-        firestore
-            .getDocument(`institutes/${ctx.instituteId}`)
-            .catch(() => null),
-    ]);
+    // 1. Authoritative latest device token is in settings/fcm (written by Flutter)
+    const settingsFcm = await firestore
+        .getDocument(`institutes/${ctx.instituteId}/settings/fcm`)
+        .catch(() => null);
     collectTokens(settingsFcm, tokens);
-    collectTokens(settingsNotifications, tokens);
-    collectTokens(instDoc, tokens);
-    const ownerUid = ctx.ownerUid ||
-        (instDoc && typeof instDoc.ownerUid === 'string' ? instDoc.ownerUid : null);
-    if (ownerUid) {
-        const userDoc = await firestore
-            .getDocument(`users/${ownerUid}`)
-            .catch(() => null);
-        collectTokens(userDoc, tokens);
+
+    // 2. Fallback to already-loaded root institute doc ONLY if settings/fcm is empty
+    if (tokens.size === 0 && ctx.instDoc) {
+        collectTokens(ctx.instDoc, tokens);
+    }
+
+    // 3. For targeted sends (<= 5 recipients), also check users/{ownerUid} and settings/notifications
+    if (!bulkMode) {
+        const ownerUid = ctx.ownerUid ||
+            (ctx.instDoc && typeof ctx.instDoc.ownerUid === 'string' ? ctx.instDoc.ownerUid : null);
+        if (ownerUid) {
+            const userDoc = await firestore.getDocument(`users/${ownerUid}`).catch(() => null);
+            collectTokens(userDoc, tokens);
+        }
+        if (tokens.size === 0) {
+            const settingsNotifications = await firestore
+                .getDocument(`institutes/${ctx.instituteId}/settings/notifications`)
+                .catch(() => null);
+            collectTokens(settingsNotifications, tokens);
+        }
     }
     return Array.from(tokens);
 }
@@ -3297,15 +3325,28 @@ async function dispatchAnnouncementPush(env, firestore, announcement, deps = {})
     const startedAt = nowIso();
     await firestore
         .setDocument(`system_announcements/${announcement.id}`, {
-        pushStatus: 'sending',
-        lastPushAttemptAt: startedAt,
-        updatedAt: announcement.updatedAt || startedAt,
-    })
+            pushStatus: 'sending',
+            lastPushAttemptAt: startedAt,
+            updatedAt: announcement.updatedAt || startedAt,
+        })
         .catch(() => undefined);
     const matched = await resolveMatchedInstitutes(firestore, announcement.targetType, announcement.targetInstituteIds, announcement.targetPlanIds, announcement.expiringWithinDays);
     const recipientBatch = matched.slice(0, MAX_PUSH_RECIPIENTS);
-    const tokenGroups = await Promise.all(recipientBatch.map(async (ctx) => resolveInstituteFcmTokens(firestore, ctx)));
-    const tokens = Array.from(new Set(tokenGroups.flat()));
+    const bulkMode = recipientBatch.length > 5;
+    const tokenGroups = await Promise.all(
+        recipientBatch.map(async (ctx) => {
+            const list = await resolveInstituteFcmTokens(firestore, ctx, { bulkMode });
+            return { instituteId: ctx.instituteId, list };
+        })
+    );
+    const tokenToInstitutes = new Map();
+    for (const g of tokenGroups) {
+        for (const t of g.list) {
+            if (!tokenToInstitutes.has(t)) tokenToInstitutes.set(t, new Set());
+            tokenToInstitutes.get(t).add(g.instituteId);
+        }
+    }
+    const tokens = Array.from(tokenToInstitutes.keys());
     let result;
     if (matched.length === 0) {
         result = {
@@ -3349,6 +3390,7 @@ async function dispatchAnnouncementPush(env, firestore, announcement, deps = {})
         };
         let sent = 0;
         let failed = 0;
+        let firstError = null;
         if (deps.send) {
             for (const token of tokens) {
                 const ok = await deps.send(env, { ...payload, token }).catch(() => false);
@@ -3362,6 +3404,23 @@ async function dispatchAnnouncementPush(env, firestore, announcement, deps = {})
             const batch = await sendFcmNotifications(env, tokens, payload);
             sent = batch.sent;
             failed = batch.failed;
+            firstError = batch.results?.find((r) => !r.success && r.error)?.error || null;
+            // Prune unregistered/404 tokens so future broadcasts don't hit dead devices
+            const deadResults = (batch.results || []).filter(
+                (r) => !r.success && typeof r.error === 'string' && r.error.startsWith('FCM_404')
+            );
+            for (const dead of deadResults.slice(0, 5)) {
+                const instIds = tokenToInstitutes.get(dead.token);
+                if (!instIds) continue;
+                for (const iid of instIds) {
+                    await firestore
+                        .setDocument(`institutes/${iid}/settings/fcm`, {
+                            fcmToken: null,
+                            updatedAt: nowIso(),
+                        })
+                        .catch(() => undefined);
+                }
+            }
         }
         result = {
             pushStatus: sent > 0 ? (failed > 0 ? 'partial' : 'sent') : 'failed',
@@ -3371,28 +3430,28 @@ async function dispatchAnnouncementPush(env, firestore, announcement, deps = {})
             pushDelivered: sent,
             pushFailed: failed,
             lastPushError: failed > 0
-                ? `${failed} of ${tokens.length} device push deliveries failed.`
+                ? `${failed} of ${tokens.length} device push deliveries failed.${firstError ? ` (${firstError})` : ''}`
                 : null,
         };
     }
     await firestore
         .setDocument(`system_announcements/${announcement.id}`, {
-        ...result,
-        updatedAt: announcement.updatedAt || startedAt,
-    })
+            ...result,
+            updatedAt: announcement.updatedAt || startedAt,
+        })
         .catch(() => undefined);
     await firestore
         .setDocument(`subscription_audit_logs/log_${Date.now()}_annpush`, {
-        action: result.pushStatus === 'sent' || result.pushStatus === 'partial'
-            ? 'ANNOUNCEMENT_PUSH_SENT'
-            : 'ANNOUNCEMENT_PUSH_FAILED',
-        targetId: announcement.id,
-        performedBy: announcement.createdBy || 'system',
-        oldValue: announcement.pushStatus,
-        newValue: result.pushStatus,
-        reason: `${announcement.title} (${result.pushDelivered}/${result.pushDeviceCount} devices)`,
-        timestamp: nowIso(),
-    })
+            action: result.pushStatus === 'sent' || result.pushStatus === 'partial'
+                ? 'ANNOUNCEMENT_PUSH_SENT'
+                : 'ANNOUNCEMENT_PUSH_FAILED',
+            targetId: announcement.id,
+            performedBy: announcement.createdBy || 'system',
+            oldValue: announcement.pushStatus,
+            newValue: result.pushStatus,
+            reason: `${announcement.title} (${result.pushDelivered}/${result.pushDeviceCount} devices)`,
+            timestamp: nowIso(),
+        })
         .catch(() => undefined);
     return { ...announcement, ...result };
 }
@@ -3590,9 +3649,9 @@ async function processDueAnnouncements(env, firestore, deps = {}) {
         if (ann.endsAt && Number.isFinite(Date.parse(ann.endsAt)) && Date.parse(ann.endsAt) <= nowMs) {
             await firestore
                 .setDocument(`system_announcements/${ann.id}`, {
-                status: 'expired',
-                updatedAt: nowIso(),
-            })
+                    status: 'expired',
+                    updatedAt: nowIso(),
+                })
                 .catch(() => undefined);
             expired++;
             continue;
@@ -3609,10 +3668,10 @@ async function processDueAnnouncements(env, firestore, deps = {}) {
             };
             await firestore
                 .setDocument(`system_announcements/${current.id}`, {
-                status: 'published',
-                publishedAt: current.publishedAt,
-                updatedAt: current.updatedAt,
-            })
+                    status: 'published',
+                    publishedAt: current.publishedAt,
+                    updatedAt: current.updatedAt,
+                })
                 .catch(() => undefined);
             published++;
         }
@@ -3968,15 +4027,16 @@ class SubscriptionService {
             remaining = 0;
         }
         const catalog = await resolvePlanCatalogDoc(this.firestore);
+        const catalogPlan = findPlanById(catalog.plans, planId, {
+            allowInactiveOrArchived: true,
+            fallbackFirst: false,
+        });
         // Preserve purchased plan terms/entitlements when an active subscription has a stored snapshot;
         // otherwise resolve dynamically from the current plan catalog (supporting legacy docs).
         const livePlan = (storedPlanSnapshot && storedPlanSnapshot.id.toLowerCase() === planId.toLowerCase()
             ? storedPlanSnapshot
             : null) ||
-            findPlanById(catalog.plans, planId, {
-                allowInactiveOrArchived: true,
-                fallbackFirst: false,
-            }) ||
+            catalogPlan ||
             storedPlanSnapshot;
         const nowDate = new Date();
         const y = nowDate.getUTCFullYear();
@@ -3988,7 +4048,8 @@ class SubscriptionService {
         const resolvedQuotas = isValid && livePlan
             ? {
                 ...livePlan.quotas,
-                dailyBackupRestoreLimit: Math.min(livePlan.quotas.dailyBackupRestoreLimit, DEFAULT_DAILY_BACKUP_RESTORE_LIMIT),
+                dailyBackupRestoreLimit:
+                    catalogPlan?.quotas?.dailyBackupRestoreLimit ?? livePlan.quotas.dailyBackupRestoreLimit,
             }
             : { ...RESTRICTED_ENTITLEMENTS.quotas };
         const baseScreens = isValid && livePlan
@@ -4012,11 +4073,12 @@ class SubscriptionService {
         const backupUsed = institute.backupOpsDate === verifiedCalendarDay
             ? Math.max(0, Number(institute.backupOpsCount || 0))
             : 0;
+        const isBackupUnlimited = isValid && resolvedFeatures.cloudSync === 'full' && (backupLimit < 0 || backupLimit >= 999999);
         const dailyBackupOps = {
             dateKey: verifiedCalendarDay,
             used: backupUsed,
-            limit: backupLimit,
-            remaining: Math.max(0, backupLimit - backupUsed),
+            limit: isBackupUnlimited ? -1 : backupLimit,
+            remaining: isBackupUnlimited ? 999999 : Math.max(0, backupLimit - backupUsed),
             resetAt: nextVerificationAt,
         };
         const effectivePlanId = isValid && livePlan ? livePlan.id : (livePlan?.id || '');
@@ -5329,12 +5391,12 @@ class ExpiryService {
         if (attemptCount === 1) {
             await this.firestore
                 .createDocument(`institutes/${instituteId}`, 'notifications', {
-                title,
-                message: body,
-                type: 'subscription',
-                createdAt: nowIso(),
-                read: false,
-            })
+                    title,
+                    message: body,
+                    type: 'subscription',
+                    createdAt: nowIso(),
+                    read: false,
+                })
                 .catch((e) => console.warn('In-app notification write notice:', e));
         }
         // 5. Fetch device FCM token if available (supports both settings/fcm and root institute doc)
@@ -7217,18 +7279,18 @@ export default {
         ctx.waitUntil(expiryService
             .processDailyExpirations()
             .then((result) => {
-            console.log(`[Cron Trigger] Complete. Processed: ${result.processed}, Expired: ${result.expired}, Notifications Sent: ${result.notificationsSent}`);
-        })
+                console.log(`[Cron Trigger] Complete. Processed: ${result.processed}, Expired: ${result.expired}, Notifications Sent: ${result.notificationsSent}`);
+            })
             .catch((err) => {
-            console.error('[Cron Trigger Error] Failed hourly processing:', err);
-        }));
+                console.error('[Cron Trigger Error] Failed hourly processing:', err);
+            }));
         ctx.waitUntil(processDueAnnouncements(env, firestore)
             .then((result) => {
-            console.log(`[Cron Trigger] Announcements complete. Processed: ${result.processed}, Published: ${result.published}, Pushed: ${result.pushed}, Failed: ${result.failed}, Expired: ${result.expired}`);
-        })
+                console.log(`[Cron Trigger] Announcements complete. Processed: ${result.processed}, Published: ${result.published}, Pushed: ${result.pushed}, Failed: ${result.failed}, Expired: ${result.expired}`);
+            })
             .catch((err) => {
-            console.error('[Cron Trigger Error] Failed announcement processing:', err);
-        }));
+                console.error('[Cron Trigger Error] Failed announcement processing:', err);
+            }));
     },
 };
 export { SubscriptionService, TrialService, BackupQuotaService, PaymentService, ExpiryService, AdminService, AnalyticsService, FirestoreClient, SUBSCRIPTION_PLANS, SCREEN_KEYS, FEATURE_KEYS, CANONICAL_FEATURES, isKnownFeatureId, resolveEffectiveEntitlements, updateGlobalFeatureOverrides, handleAdminUpdateFeatures, handleAdminUpdateInstituteRestrictions, handleAdminRevalidateLicense, resolveAppConfig, updateAppConfig, listAnnouncements, listActiveAnnouncementsForInstitute, previewAnnouncementAudience, processDueAnnouncements, saveAnnouncement, deleteAnnouncement, normalizePlanDef, sanitizePlanPayload, createDynamicPlan, updateDynamicPlan, setDynamicPlanStatus, deleteOrArchiveDynamicPlan, DEFAULT_TRIAL_DAYS, timingSafeEqualBytes, timingSafeEqualStrings, hexToBytes, verifySignatureConstantTime, rateLimitKeys, EmailService, buildOtpEmailTemplate, buildLoginNotificationTemplate, sanitizeHeaderValue, dotStuffSmtpBody, OtpService, OTP_EXPIRY_MS, OTP_RATE_LIMIT_WINDOW_MS, OTP_MAX_ATTEMPTS, generateNumericOtp, hashOtp, };
