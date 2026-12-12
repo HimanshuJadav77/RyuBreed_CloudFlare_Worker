@@ -2770,10 +2770,9 @@ function quotaForFeature(featureId, quotas) {
         };
     }
     if (featureId === 'cloudSync') {
-        const isUnlimited = quotas.dailyBackupRestoreLimit < 0 || quotas.dailyBackupRestoreLimit >= 999999;
         return {
-            limit: quotas.dailyBackupRestoreLimit,
-            unlimited: isUnlimited,
+            limit: -1,
+            unlimited: true,
         };
     }
     return undefined;
@@ -4048,8 +4047,7 @@ class SubscriptionService {
         const resolvedQuotas = isValid && livePlan
             ? {
                 ...livePlan.quotas,
-                dailyBackupRestoreLimit:
-                    catalogPlan?.quotas?.dailyBackupRestoreLimit ?? livePlan.quotas.dailyBackupRestoreLimit,
+                dailyBackupRestoreLimit: -1,
             }
             : { ...RESTRICTED_ENTITLEMENTS.quotas };
         const baseScreens = isValid && livePlan
@@ -4068,17 +4066,13 @@ class SubscriptionService {
             appVersion: appVersion || null,
             isSubscriptionValid: isValid,
         });
-        // Read-only daily backup/restore quota summary (NEVER increments or consumes a slot!)
-        const backupLimit = isValid && resolvedFeatures.cloudSync === 'full' ? resolvedQuotas.dailyBackupRestoreLimit : 0;
-        const backupUsed = institute.backupOpsDate === verifiedCalendarDay
-            ? Math.max(0, Number(institute.backupOpsCount || 0))
-            : 0;
-        const isBackupUnlimited = isValid && resolvedFeatures.cloudSync === 'full' && (backupLimit < 0 || backupLimit >= 999999);
+        // Read-only daily backup/restore summary (unlimited for active Cloud Sync plans)
+        const hasCloudSync = isValid && resolvedFeatures.cloudSync === 'full';
         const dailyBackupOps = {
             dateKey: verifiedCalendarDay,
-            used: backupUsed,
-            limit: isBackupUnlimited ? -1 : backupLimit,
-            remaining: isBackupUnlimited ? 999999 : Math.max(0, backupLimit - backupUsed),
+            used: 0,
+            limit: hasCloudSync ? -1 : 0,
+            remaining: hasCloudSync ? 999999 : 0,
             resetAt: nextVerificationAt,
         };
         const effectivePlanId = isValid && livePlan ? livePlan.id : (livePlan?.id || '');
@@ -4585,28 +4579,18 @@ class BackupQuotaService {
         const subService = new SubscriptionService(this.firestore, this.env);
         const status = await subService.getSubscriptionStatus(instituteId);
         const { dateKey, resetAt } = getUtcDateKeyAndReset();
-        const planLimit = status.quotas?.dailyBackupRestoreLimit ?? this.resolveConfiguredDefaultLimit();
-        const isUnlimited = planLimit < 0 || planLimit >= 999999;
-        const limit = status.isValid && status.featurePermissions.cloudSync === 'full'
-            ? (isUnlimited ? 999999 : Math.max(0, planLimit))
-            : 0;
-        const instDoc = await this.firestore.getDocument(`institutes/${instituteId}`);
-        const rawUsed = instDoc && instDoc.backupOpsDate === dateKey
-            ? Math.max(0, Number(instDoc.backupOpsCount || 0))
-            : 0;
-        const remaining = Math.max(0, limit - rawUsed);
+        const canOperate = Boolean(status.isValid && status.featurePermissions.cloudSync === 'full');
         return {
             dateKey,
-            used: rawUsed,
-            limit,
-            remaining,
+            used: 0,
+            limit: canOperate ? -1 : 0,
+            remaining: canOperate ? 999999 : 0,
             resetAt,
-            canOperate: status.isValid && status.featurePermissions.cloudSync === 'full' && remaining > 0,
+            canOperate,
         };
     }
     /**
-     * Authorizes and atomically consumes 1 combined daily backup/restore slot
-     * using optimistic concurrency control (`currentDocument.updateTime`) + requestId idempotency.
+     * Authorizes backup/restore operation without daily operation caps.
      */
     async authorizeOperation(instituteId, operation, requestId) {
         if (operation !== 'backup' && operation !== 'restore') {
@@ -4616,142 +4600,23 @@ class BackupQuotaService {
         if (!trimmedReqId || trimmedReqId.length < 4 || trimmedReqId.length > 128) {
             throw new AppError('Valid requestId (4-128 chars) is required', 400, 'INVALID_REQUEST_ID');
         }
-        // 1. Validate subscription and cloudSync entitlement first (consumes ZERO slots on rejection)
         const subService = new SubscriptionService(this.firestore, this.env);
         const status = await subService.getSubscriptionStatus(instituteId);
         if (!status.isValid || status.featurePermissions.cloudSync !== 'full') {
             throw new ForbiddenError('Cloud backup and restore require an active subscription or trial with Cloud Sync enabled.');
         }
-        const planLimit = status.quotas?.dailyBackupRestoreLimit ?? this.resolveConfiguredDefaultLimit();
-        const isUnlimited = planLimit < 0 || planLimit >= 999999;
-        const limit = isUnlimited ? 999999 : Math.max(0, planLimit);
-        if (limit <= 0) {
-            throw new ForbiddenError('Cloud backup/restore is not included in your current plan.');
-        }
         const { dateKey, resetAt } = getUtcDateKeyAndReset();
-        const usageDocPath = `institutes/${instituteId}/usage/backup_${dateKey}`;
-        const idempDocPath = `institutes/${instituteId}/backup_ops_log/${trimmedReqId}`;
-        // 2. Idempotency check so network retries of the SAME logical backup/restore don't double-charge
-        const existingOp = await this.firestore.getDocument(idempDocPath);
-        if (existingOp && existingOp.dateKey === dateKey) {
-            return {
-                authorized: true,
-                operation: existingOp.operation || operation,
-                requestId: trimmedReqId,
-                dateKey,
-                used: existingOp.used ?? 1,
-                limit: existingOp.limit ?? limit,
-                remaining: existingOp.remaining ?? Math.max(0, limit - (existingOp.used ?? 1)),
-                resetAt: existingOp.resetAt || resetAt,
-                canOperate: (existingOp.remaining ?? 0) > 0,
-                idempotentReplay: true,
-            };
-        }
-        // 3. Atomic increment loop with optimistic concurrency control (up to 4 retries)
-        for (let attempt = 0; attempt < 4; attempt++) {
-            const [instDoc, usageDoc] = await Promise.all([
-                this.firestore.getDocument(`institutes/${instituteId}`),
-                this.firestore.getDocument(usageDocPath),
-            ]);
-            const currentFromUsage = usageDoc ? Number(usageDoc.count || 0) : null;
-            const currentFromInst = instDoc && instDoc.backupOpsDate === dateKey ? Number(instDoc.backupOpsCount || 0) : 0;
-            const currentUsed = Math.max(0, currentFromUsage ?? currentFromInst);
-            if (currentUsed >= limit) {
-                throw new AppError(`Daily cloud backup/restore limit reached (${limit}/${limit}). Next reset at ${resetAt}.`, 429, 'BACKUP_DAILY_LIMIT_REACHED');
-            }
-            const nextUsed = currentUsed + 1;
-            const remaining = Math.max(0, limit - nextUsed);
-            const writes = [
-                {
-                    currentDocument: usageDoc?._updateTime
-                        ? { updateTime: usageDoc._updateTime }
-                        : { exists: false },
-                    update: {
-                        name: usageDocPath,
-                        fields: {
-                            dateKey,
-                            count: nextUsed,
-                            limit,
-                            lastOperation: operation,
-                            lastRequestId: trimmedReqId,
-                            updatedAt: nowIso(),
-                        },
-                    },
-                },
-                {
-                    ...(instDoc?._updateTime ? { currentDocument: { updateTime: instDoc._updateTime } } : {}),
-                    update: {
-                        name: `institutes/${instituteId}`,
-                        fields: {
-                            backupOpsDate: dateKey,
-                            backupOpsCount: nextUsed,
-                            backupOpsLimit: limit,
-                            updatedAt: nowIso(),
-                        },
-                        updateMask: ['backupOpsDate', 'backupOpsCount', 'backupOpsLimit', 'updatedAt'],
-                    },
-                },
-                {
-                    currentDocument: { exists: false },
-                    update: {
-                        name: idempDocPath,
-                        fields: {
-                            requestId: trimmedReqId,
-                            operation,
-                            dateKey,
-                            used: nextUsed,
-                            limit,
-                            remaining,
-                            resetAt,
-                            createdAt: nowIso(),
-                        },
-                    },
-                },
-            ];
-            try {
-                await this.firestore.commitBatchWrites(writes);
-                return {
-                    authorized: true,
-                    operation,
-                    requestId: trimmedReqId,
-                    dateKey,
-                    used: nextUsed,
-                    limit,
-                    remaining,
-                    resetAt,
-                    canOperate: remaining > 0,
-                };
-            }
-            catch (err) {
-                const msg = err instanceof Error ? err.message : String(err);
-                const isConflict = msg.includes('FAILED_PRECONDITION') ||
-                    msg.includes('ALREADY_EXISTS') ||
-                    msg.includes('ABORTED') ||
-                    msg.includes('409') ||
-                    msg.includes('412');
-                if (isConflict && attempt < 3) {
-                    // Check idempotency again in case a duplicate concurrent request succeeded
-                    const replay = await this.firestore.getDocument(idempDocPath);
-                    if (replay && replay.dateKey === dateKey) {
-                        return {
-                            authorized: true,
-                            operation: replay.operation || operation,
-                            requestId: trimmedReqId,
-                            dateKey,
-                            used: replay.used ?? 1,
-                            limit: replay.limit ?? limit,
-                            remaining: replay.remaining ?? 0,
-                            resetAt: replay.resetAt || resetAt,
-                            canOperate: (replay.remaining ?? 0) > 0,
-                            idempotentReplay: true,
-                        };
-                    }
-                    continue;
-                }
-                throw err;
-            }
-        }
-        throw new AppError('Could not reserve daily backup operation slot due to contention', 409, 'CONTENTION');
+        return {
+            authorized: true,
+            operation,
+            requestId: trimmedReqId,
+            dateKey,
+            used: 0,
+            limit: -1,
+            remaining: 999999,
+            resetAt,
+            canOperate: true,
+        };
     }
 }
 
