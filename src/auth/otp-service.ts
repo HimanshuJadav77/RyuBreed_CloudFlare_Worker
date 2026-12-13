@@ -104,11 +104,30 @@ export class OtpService {
   }
 
   private getHmacSecret(): string {
-    return (
-      this.env.OTP_HMAC_SECRET ||
-      this.env.LICENSE_SIGNING_SECRET ||
-      'ryubreed-otp-hmac-fallback-secret'
-    );
+    const secret = this.env.OTP_HMAC_SECRET?.trim();
+    if (secret && secret.length > 0) {
+      return secret;
+    }
+    // Fallback chain ONLY allowed in test/development environments
+    const isTestOrDevEnv =
+      !this.env ||
+      this.env.ENVIRONMENT === 'test' ||
+      this.env.ENVIRONMENT === 'development' ||
+      this.env.FIREBASE_PROJECT_ID === 'test-project-id';
+    if (isTestOrDevEnv) {
+      return (
+        this.env.LICENSE_SIGNING_SECRET?.trim() ||
+        'ryubreed-otp-hmac-fallback-secret'
+      );
+    }
+    // Production: require OTP_HMAC_SECRET with sufficient entropy
+    const prodSecret = this.env.OTP_HMAC_SECRET?.trim();
+    if (!prodSecret || prodSecret.length < 32) {
+      throw new Error(
+        'SECURITY_CONFIG_ERROR: OTP_HMAC_SECRET (min 32 chars) is required in production. Set OTP_HMAC_SECRET in environment secrets.'
+      );
+    }
+    return prodSecret;
   }
 
   async sendOtp(params: {

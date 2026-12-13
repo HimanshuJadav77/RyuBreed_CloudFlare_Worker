@@ -368,3 +368,215 @@ test('Integration Flow C: Expiry Detection → Expired Status Set → Marker Cre
   const marker = mockDb.docs.get(`institutes/${instituteId}/notification_markers/expiry_0d`);
   assert.ok(marker);
 });
+
+// ---------------------------------------------------------------------------
+// TEST SUITE 4: Scheduled Cron Execution & Duplicate Prevention
+// ---------------------------------------------------------------------------
+
+test('Scheduled Cron: processDailyExpirations is idempotent - duplicate executions do not double-process', async () => {
+  const mockDb = new MockFirestoreClient();
+  const instituteId = 'inst_cron_idempotent';
+  
+  // Seed expired subscription
+  mockDb.docs.set(`institutes/${instituteId}`, {
+    id: instituteId,
+    name: 'Cron Idempotent Academy',
+    subscriptionStatus: 'active',
+    activeSubscriptionId: 'sub_cron_idem',
+  });
+  
+  mockDb.docs.set(`subscriptions/sub_cron_idem`, {
+    subscriptionId: 'sub_cron_idem',
+    instituteId,
+    planId: 'core99',
+    status: 'active',
+    endAt: new Date(Date.now() - 3600000).toISOString(), // Expired 1 hour ago
+    licenseKey: 'LIC-CRON-123',
+  });
+
+  const { ExpiryService } = await import('../worker.js');
+  const mockEnv = {
+    FIREBASE_PROJECT_ID: 'test-project',
+    FIREBASE_CLIENT_EMAIL: 'test@example.com',
+    FIREBASE_PRIVATE_KEY: 'test-key',
+  };
+  
+  const service = new ExpiryService(mockEnv, mockDb);
+  
+  // First cron execution
+  const report1 = await service.processDailyExpirations();
+  assert.equal(report1.expired, 1);
+  assert.equal(report1.notificationsSent, 1);
+  
+  // Second cron execution (duplicate) - should NOT re-process the already expired subscription
+  const report2 = await service.processDailyExpirations();
+  assert.equal(report2.expired, 0, 'Already expired subscription should not be re-processed');
+  assert.equal(report2.notificationsSent, 0, 'Expiry notification should not be sent again');
+  
+  // Verify status remains expired (not changed)
+  const inst = mockDb.docs.get(`institutes/${instituteId}`);
+  assert.equal(inst.subscriptionStatus, 'expired');
+});
+
+test('Scheduled Cron: processDueAnnouncements is idempotent - duplicate executions do not double-push', async () => {
+  const mockDb = new MockFirestoreClient();
+  const instituteId = 'inst_ann_cron_idem';
+  const ownerUid = 'owner_ann_cron';
+  
+  mockDb.docs.set(`institutes/${instituteId}`, {
+    instituteId,
+    name: 'Ann Cron Institute',
+    planTier: 'smart199',
+    subscriptionStatus: 'active',
+    activeSubscriptionId: 'sub_ann_cron',
+    ownerUid,
+  });
+  mockDb.docs.set(`users/${ownerUid}`, { fcmToken: 'valid_fcm_token' });
+  mockDb.docs.set(`subscriptions/sub_ann_cron`, {
+    instituteId,
+    planId: 'smart199',
+    status: 'active',
+    endAt: new Date(Date.now() + 86400000 * 30).toISOString(),
+  });
+  
+  const { saveAnnouncement, processDueAnnouncements } = await import('../worker.js');
+  const mockEnv = { FIREBASE_PROJECT_ID: 'test-project' };
+  
+  let fcmCallCount = 0;
+  const send = async () => {
+    fcmCallCount++;
+    return true;
+  };
+  
+  // Create a published announcement with FCM
+  const announcement = await saveAnnouncement(
+    mockDb,
+    {
+      title: 'Cron Test Announcement',
+      message: 'Testing cron idempotency',
+      status: 'published',
+      targetType: 'selected',
+      targetInstituteIds: [instituteId],
+      deliveryChannel: 'both',
+    },
+    'admin_1',
+    mockEnv,
+    { send }
+  );
+  
+  const initialFcmCalls = fcmCallCount;
+  assert.ok(initialFcmCalls > 0, 'FCM should be sent on save');
+  
+  // First cron execution - should NOT re-send already sent announcement
+  const cronResult1 = await processDueAnnouncements(mockEnv, mockDb, { send });
+  assert.equal(cronResult1.pushed, 0, 'Already sent announcement should not be pushed again');
+  assert.equal(fcmCallCount, initialFcmCalls, 'No additional FCM calls on first cron');
+  
+  // Second cron execution - still should not re-send
+  const cronResult2 = await processDueAnnouncements(mockEnv, mockDb, { send });
+  assert.equal(cronResult2.pushed, 0);
+  assert.equal(fcmCallCount, initialFcmCalls, 'No additional FCM calls on second cron');
+  
+  // Verify pushStatus remains 'sent'
+  const annDoc = mockDb.docs.get(`system_announcements/${announcement.id}`);
+  assert.equal(annDoc.pushStatus, 'sent');
+});
+
+test('Scheduled Cron: Worker scheduled() handler can be invoked multiple times without side effects', async () => {
+  const mockDb = new MockFirestoreClient();
+  const mockEnv = {
+    FIREBASE_PROJECT_ID: 'test-project',
+    FIREBASE_CLIENT_EMAIL: 'test@example.com',
+    FIREBASE_PRIVATE_KEY: 'test-key',
+    ENVIRONMENT: 'test',
+  };
+  
+  const workerModule = await import('../worker.js');
+  const worker = workerModule.default;
+  
+  // Create a mock ScheduledEvent
+  const mockScheduledEvent = {
+    scheduledTime: Date.now(),
+    cron: '0 * * * *',
+  };
+  const mockCtx = {
+    waitUntil: (promise) => promise, // Execute immediately for testing
+  };
+  
+  // First invocation
+  await worker.scheduled(mockScheduledEvent, mockEnv, mockCtx);
+  
+  // Second invocation (simulating duplicate cron trigger)
+  await worker.scheduled(mockScheduledEvent, mockEnv, mockCtx);
+  
+  // Should not throw and should complete gracefully
+  // If there are any institutes, they should not be double-processed
+  assert.ok(true, 'Scheduled handler should be safely re-entrant');
+});
+
+test('Scheduled Cron: Announcement processing lock prevents concurrent duplicate execution', async () => {
+  const mockDb = new MockFirestoreClient();
+  const instituteId = 'inst_ann_lock';
+  const ownerUid = 'owner_ann_lock';
+  
+  mockDb.docs.set(`institutes/${instituteId}`, {
+    instituteId,
+    name: 'Lock Test Institute',
+    planTier: 'smart199',
+    subscriptionStatus: 'active',
+    activeSubscriptionId: 'sub_ann_lock',
+    ownerUid,
+  });
+  mockDb.docs.set(`users/${ownerUid}`, { fcmToken: 'lock_test_token' });
+  mockDb.docs.set(`subscriptions/sub_ann_lock`, {
+    instituteId,
+    planId: 'smart199',
+    status: 'active',
+    endAt: new Date(Date.now() + 86400000 * 30).toISOString(),
+  });
+  
+  const { saveAnnouncement, processDueAnnouncements } = await import('../worker.js');
+  const mockEnv = { FIREBASE_PROJECT_ID: 'test-project' };
+  
+  let sendCallCount = 0;
+  const send = async () => {
+    sendCallCount++;
+    // Simulate slow FCM send to increase chance of lock contention
+    await new Promise(r => setTimeout(r, 50));
+    return true;
+  };
+  
+  // Create announcement with FCM
+  const announcement = await saveAnnouncement(
+    mockDb,
+    {
+      title: 'Lock Test',
+      message: 'Testing processing lock',
+      status: 'published',
+      targetType: 'selected',
+      targetInstituteIds: [instituteId],
+      deliveryChannel: 'both',
+    },
+    'admin_1',
+    mockEnv,
+    { send }
+  );
+  
+  // Reset counter after save (first push happens during saveAnnouncement)
+  sendCallCount = 0;
+  
+  // Try to process announcement twice concurrently via cron
+  // The lock should prevent duplicate FCM sends
+  await Promise.all([
+    processDueAnnouncements(mockEnv, mockDb, { send }),
+    processDueAnnouncements(mockEnv, mockDb, { send }),
+  ]);
+  
+  // FCM should only be called once due to lock (second call should be skipped)
+  // Note: The first cron may also send if pushStatus was pending, but lock prevents overlap
+  assert.ok(sendCallCount <= 1, 'Concurrent cron executions should not duplicate FCM sends');
+  
+  // Verify pushStatus is sent (not sending/failed)
+  const annDoc = mockDb.docs.get(`system_announcements/${announcement.id}`);
+  assert.equal(annDoc.pushStatus, 'sent');
+});

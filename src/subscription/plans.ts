@@ -117,17 +117,12 @@ export function normalizePlanDef(raw: Record<string, unknown>, index = 0): Dynam
     maxStudents: normalizeQuotaNum(rawQuotas.maxStudents ?? raw.maxStudents, defaults.quotas.maxStudents),
     maxBatches: normalizeQuotaNum(rawQuotas.maxBatches ?? raw.maxBatches, defaults.quotas.maxBatches),
     maxStaff: normalizeQuotaNum(rawQuotas.maxStaff ?? raw.maxStaff, defaults.quotas.maxStaff),
-    dailyBackupRestoreLimit: Math.max(
-      0,
-      normalizeQuotaNum(
-        rawQuotas.dailyBackupRestoreLimit ?? raw.dailyBackupRestoreLimit,
-        defaults.quotas.dailyBackupRestoreLimit
-      )
+    dailyBackupRestoreLimit: normalizeQuotaNum(
+      rawQuotas.dailyBackupRestoreLimit ?? raw.dailyBackupRestoreLimit,
+      defaults.quotas.dailyBackupRestoreLimit
     ),
   };
-  if (quotas.dailyBackupRestoreLimit === -1) {
-    quotas.dailyBackupRestoreLimit = DEFAULT_DAILY_BACKUP_RESTORE_LIMIT;
-  }
+  // -1 means Unlimited; do NOT coerce to default. normalizeQuotaNum already returns -1 for n < 0.
 
   const rawScreenPerms = (raw.screenPermissions && typeof raw.screenPermissions === 'object'
     ? (raw.screenPermissions as Record<string, unknown>)

@@ -52,6 +52,8 @@ function decodePemOrBase64(raw: string): Uint8Array {
 }
 
 function resolveSigningSeedSource(env?: Env): string {
+  // Only used in test/dev environments where LICENSE_SIGNING_PRIVATE_KEY is not configured.
+  // In production, LICENSE_SIGNING_PRIVATE_KEY is REQUIRED and this function is never called.
   const secret =
     env?.LICENSE_SIGNING_SECRET?.trim() ||
     env?.ADMIN_API_KEY?.trim() ||
@@ -69,6 +71,8 @@ async function resolveEd25519SigningKey(env?: Env): Promise<{
 }> {
   const configuredKeyId = env?.LICENSE_SIGNING_KEY_ID?.trim() || 'ed25519-v1';
   const configuredPriv = env?.LICENSE_SIGNING_PRIVATE_KEY?.trim();
+  const isProduction = env?.ENVIRONMENT === 'production';
+
   if (configuredPriv) {
     const rawBytes = decodePemOrBase64(configuredPriv);
     const pkcs8Bytes =
@@ -84,7 +88,7 @@ async function resolveEd25519SigningKey(env?: Env): Promise<{
       'pkcs8',
       pkcs8Bytes,
       'Ed25519',
-      false,
+      false, // extractable: false for production keys
       ['sign']
     );
     return { privateKey, keyId: configuredKeyId };
@@ -98,7 +102,7 @@ async function resolveEd25519SigningKey(env?: Env): Promise<{
 
   if (!isTestOrDevEnv) {
     throw new Error(
-      'SECURITY_CONFIG_ERROR: LICENSE_SIGNING_PRIVATE_KEY is required in production.'
+      'SECURITY_CONFIG_ERROR: LICENSE_SIGNING_PRIVATE_KEY is required in production. Set LICENSE_SIGNING_PRIVATE_KEY (Ed25519 PKCS#8) in environment secrets.'
     );
   }
 
@@ -115,7 +119,7 @@ async function resolveEd25519SigningKey(env?: Env): Promise<{
     'pkcs8',
     pkcs8,
     'Ed25519',
-    true,
+    true, // extractable: true ONLY for test/dev derived keys
     ['sign']
   );
 

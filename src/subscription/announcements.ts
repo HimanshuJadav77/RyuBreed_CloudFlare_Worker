@@ -4,8 +4,24 @@ import { FcmNotificationPayload, sendFcmNotifications } from '../firebase/fcm';
 import { AppError, NotFoundError } from '../utils/errors';
 import { nowIso } from '../utils/dates';
 
+export interface PaginatedResult<T> {
+  items: T[];
+  nextCursor?: string;
+  hasMore: boolean;
+}
+
 export type AnnouncementType = 'announcement' | 'maintenance' | 'subscription_reminder';
 export type AnnouncementPriority = 'low' | 'normal' | 'high';
+export const AnnouncementTargetType = {
+  all: 'all',
+  selected: 'selected',
+  plan: 'plan',
+  trial: 'trial',
+  active: 'active',
+  expired_or_revoked: 'expired_or_revoked',
+  expiring_soon: 'expiring_soon',
+} as const;
+
 export type AnnouncementTargetType =
   | 'all'
   | 'selected'
@@ -14,6 +30,16 @@ export type AnnouncementTargetType =
   | 'active'
   | 'expired_or_revoked'
   | 'expiring_soon';
+
+export const AnnouncementTargetTypeValues = [
+  'all',
+  'selected',
+  'plan',
+  'trial',
+  'active',
+  'expired_or_revoked',
+  'expiring_soon',
+] as const;
 export type AnnouncementStatus = 'draft' | 'scheduled' | 'published' | 'expired' | 'cancelled';
 export type AnnouncementDeliveryChannel = 'in_app' | 'fcm' | 'both';
 export type AnnouncementPushStatus =
@@ -443,11 +469,33 @@ function collectTokens(source: Record<string, unknown> | null, tokens: Set<strin
   }
 }
 
-async function resolveInstituteFcmTokens(
+export async function resolveInstituteFcmTokens(
   firestore: FirestoreClient,
   ctx: InstituteTargetContext
 ): Promise<string[]> {
   const tokens = new Set<string>();
+
+  // 1. Try denormalized institute_fcm_tokens lookup first (fast path)
+  const denormalizedTokens = await firestore
+    .getDocument<{ tokens?: string[] }>(`institutes/${ctx.instituteId}/fcm_tokens`)
+    .catch(() => null);
+  
+  if (denormalizedTokens?.tokens?.length) {
+    for (const token of denormalizedTokens.tokens) {
+      if (typeof token === 'string' && token.trim()) tokens.add(token.trim());
+    }
+    // If we have tokens from denormalized store, also fetch owner user tokens as supplement
+    const ownerUid = ctx.ownerUid;
+    if (ownerUid) {
+      const userDoc = await firestore
+        .getDocument<Record<string, unknown>>(`users/${ownerUid}`)
+        .catch(() => null);
+      collectTokens(userDoc, tokens);
+    }
+    return Array.from(tokens);
+  }
+
+  // 2. Fallback to legacy paths (settings/fcm, settings/notifications, institute doc, user doc)
   const [settingsFcm, settingsNotifications, instDoc] = await Promise.all([
     firestore
       .getDocument<Record<string, unknown>>(`institutes/${ctx.instituteId}/settings/fcm`)
@@ -477,6 +525,84 @@ async function resolveInstituteFcmTokens(
   return Array.from(tokens);
 }
 
+/**
+ * Paginated/resumable recipient resolution for large audiences.
+ * Returns a cursor for resuming and hasMore flag for continuation.
+ */
+export async function resolveMatchedInstitutesPaginated(
+  firestore: FirestoreClient,
+  targetType: AnnouncementTargetType,
+  targetInstituteIds: string[],
+  targetPlanIds: string[],
+  expiringWithinDays: number,
+  options: { cursor?: string; limit?: number } = {}
+): Promise<PaginatedResult<MatchedInstitute>> {
+  const { cursor, limit = 500 } = options;
+  const nowMs = Date.now();
+
+  // For 'selected' target type, we can paginate through the provided institute IDs
+  if (targetType === 'selected') {
+    const startIndex = cursor ? parseInt(cursor, 10) : 0;
+    const endIndex = Math.min(startIndex + limit, targetInstituteIds.length);
+    const matched: MatchedInstitute[] = [];
+
+    for (let i = startIndex; i < endIndex; i++) {
+      const instituteId = String(targetInstituteIds[i] || '').trim();
+      if (!instituteId) continue;
+      const inst = await firestore
+        .getDocument<Record<string, unknown>>(`institutes/${instituteId}`)
+        .catch(() => null);
+      if (!inst) continue;
+      const sub = await resolveSubscriptionForInstitute(firestore, instituteId, inst);
+      const ctx = resolveInstituteTargetContext({ ...inst, instituteId }, sub);
+      if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx, expiringWithinDays, nowMs)) {
+        matched.push({ ...ctx, name: String(inst.name || instituteId) });
+      }
+    }
+
+    return {
+      items: matched,
+      nextCursor: endIndex < targetInstituteIds.length ? String(endIndex) : undefined,
+      hasMore: endIndex < targetInstituteIds.length,
+    };
+  }
+
+  // For other target types, query all institutes and filter
+  const institutes = await firestore.runQuery('institutes', [], 5000).catch(() => []);
+  const subscriptions = await firestore.runQuery('subscriptions', [], 5000).catch(() => []);
+
+  const subById = new Map<string, Record<string, unknown>>();
+  const subByInst = new Map<string, Record<string, unknown>>();
+  for (const s of subscriptions) {
+    const sid = String(s.id || s._id || '');
+    if (sid) subById.set(sid, s);
+    const iid = String(s.instituteId || '');
+    if (iid && !subByInst.has(iid)) subByInst.set(iid, s);
+  }
+
+  const startIndex = cursor ? parseInt(cursor, 10) : 0;
+  const endIndex = Math.min(startIndex + limit, institutes.length);
+  const matched: MatchedInstitute[] = [];
+
+  for (let i = startIndex; i < endIndex; i++) {
+    const inst = institutes[i];
+    const iid = String(inst.instituteId || inst._id || inst.id || '').trim();
+    if (!iid) continue;
+    const activeSubId = inst.activeSubscriptionId ? String(inst.activeSubscriptionId) : '';
+    const sub = (activeSubId ? subById.get(activeSubId) : null) || subByInst.get(iid) || null;
+    const ctx = resolveInstituteTargetContext(inst, sub);
+    if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx, expiringWithinDays, nowMs)) {
+      matched.push({ ...ctx, name: String(inst.name || iid) });
+    }
+  }
+
+  return {
+    items: matched,
+    nextCursor: endIndex < institutes.length ? String(endIndex) : undefined,
+    hasMore: endIndex < institutes.length,
+  };
+}
+
 export interface AnnouncementPushResult {
   pushStatus: AnnouncementPushStatus;
   pushSentAt: string | null;
@@ -491,12 +617,62 @@ export interface AnnouncementPushDeps {
   send?: (env: Env, payload: FcmNotificationPayload) => Promise<boolean>;
 }
 
+export interface ProcessingLock {
+  lockKey: string;
+  acquiredAt: string;
+  expiresAt: string;
+}
+
+const PROCESSING_LOCK_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+async function acquireProcessingLock(
+  firestore: FirestoreClient,
+  announcementId: string
+): Promise<boolean> {
+  const lockKey = `announcement_push_lock/${announcementId}`;
+  const now = Date.now();
+  const lockDoc = await firestore.getDocument<ProcessingLock>(lockKey).catch(() => null);
+  
+  if (lockDoc) {
+    const expiresAt = Date.parse(lockDoc.expiresAt);
+    if (Number.isFinite(expiresAt) && expiresAt > now) {
+      // Lock is still valid, another process is handling this
+      return false;
+    }
+    // Lock expired, we can take it
+  }
+  
+  const newLock: ProcessingLock = {
+    lockKey,
+    acquiredAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + PROCESSING_LOCK_TTL_MS).toISOString(),
+  };
+  
+  await firestore.setDocument(lockKey, newLock as unknown as Record<string, unknown>).catch(() => false);
+  return true;
+}
+
+async function releaseProcessingLock(
+  firestore: FirestoreClient,
+  announcementId: string
+): Promise<void> {
+  const lockKey = `announcement_push_lock/${announcementId}`;
+  await firestore.setDocument(lockKey, { lockKey, acquiredAt: '', expiresAt: '' } as unknown as Record<string, unknown>).catch(() => undefined);
+}
+
 async function dispatchAnnouncementPush(
   env: Env,
   firestore: FirestoreClient,
   announcement: SystemAnnouncement,
   deps: AnnouncementPushDeps = {}
 ): Promise<SystemAnnouncement> {
+  // Idempotency: acquire processing lock to prevent duplicate concurrent processing
+  const lockAcquired = await acquireProcessingLock(firestore, announcement.id);
+  if (!lockAcquired) {
+    // Another process is already handling this announcement
+    return { ...announcement, pushStatus: 'pending' as AnnouncementPushStatus };
+  }
+
   const startedAt = nowIso();
   await firestore
     .setDocument(`system_announcements/${announcement.id}`, {
@@ -560,14 +736,17 @@ async function dispatchAnnouncementPush(
       },
     };
 
+    // Always use concurrent sendFcmNotifications (bounded concurrency) for production
+    // deps.send is only for testing and should also be concurrent in practice
     let sent = 0;
     let failed = 0;
     if (deps.send) {
-      for (const token of tokens) {
-        const ok = await deps.send(env, { ...payload, token }).catch(() => false);
-        if (ok) sent++;
-        else failed++;
-      }
+      // For testing: use provided send function but run concurrently
+      const results = await Promise.allSettled(
+        tokens.map((token) => deps.send!(env, { ...payload, token }))
+      );
+      sent = results.filter((r) => r.status === 'fulfilled' && r.value === true).length;
+      failed = tokens.length - sent;
     } else {
       const batch = await sendFcmNotifications(env, tokens, payload);
       sent = batch.sent;
@@ -609,6 +788,9 @@ async function dispatchAnnouncementPush(
       timestamp: nowIso(),
     })
     .catch(() => undefined);
+
+  // Release processing lock
+  await releaseProcessingLock(firestore, announcement.id);
 
   return { ...announcement, ...result };
 }
@@ -820,6 +1002,7 @@ export async function saveAnnouncement(
 /**
  * Cron-safe processor for scheduled announcements. Publishes announcements
  * whose start window has opened and sends any pending FCM push delivery once.
+ * Idempotent: uses pushStatus and processing locks to avoid duplicate work.
  */
 export async function processDueAnnouncements(
   env: Env,
@@ -838,6 +1021,7 @@ export async function processDueAnnouncements(
     processed++;
     if (ann.status === 'draft' || ann.status === 'cancelled' || ann.status === 'expired') continue;
 
+    // Handle expiration
     if (ann.endsAt && Number.isFinite(Date.parse(ann.endsAt)) && Date.parse(ann.endsAt) <= nowMs) {
       await firestore
         .setDocument(`system_announcements/${ann.id}`, {
@@ -849,9 +1033,11 @@ export async function processDueAnnouncements(
       continue;
     }
 
+    // Not yet due
     if (!isDue(ann.startsAt, nowMs)) continue;
 
     let current = ann;
+    // Publish scheduled announcements whose window has opened
     if (current.status === 'scheduled') {
       current = {
         ...current,
@@ -869,6 +1055,11 @@ export async function processDueAnnouncements(
       published++;
     }
 
+    // Idempotent push processing:
+    // Only process if push is requested, announcement is active/publishable,
+    // and pushStatus indicates work is needed (pending/sending).
+    // The dispatchAnnouncementPush function uses a processing lock to prevent
+    // concurrent duplicate execution.
     const shouldPush =
       current.isActive &&
       includesPush(current.deliveryChannel) &&
@@ -876,6 +1067,7 @@ export async function processDueAnnouncements(
     if (shouldPush) {
       try {
         const result = await dispatchAnnouncementPush(env, firestore, current, deps);
+        // Count as pushed if sent or partial (some delivered)
         if (result.pushStatus === 'sent' || result.pushStatus === 'partial') pushed++;
         else failed++;
       } catch (err) {

@@ -8,6 +8,7 @@ import { BackupOperationType, BackupQuotaService } from '../subscription/backup-
 import { jsonResponse } from '../utils/response';
 import { UnauthorizedError, ForbiddenError } from '../utils/errors';
 import { assertRequiredString, parseJsonBody } from '../utils/validation';
+import { createRateLimiter, rateLimitKeys } from '../utils/rate-limiter';
 
 async function authenticateRequest(
   request: Request,
@@ -33,7 +34,18 @@ async function authenticateRequest(
     );
   }
 
+  // Apply subscription rate limiting using verified UID
+  await applySubscriptionRateLimit(env, user.uid);
+
   return { user, instituteId };
+}
+
+async function applySubscriptionRateLimit(env: Env, userUid: string): Promise<void> {
+  const rateLimit = createRateLimiter(env, 'subscription');
+  const result = await rateLimit(new Request('http://internal'), () => `uid:${userUid}`);
+  if (!result.allowed) {
+    throw new ForbiddenError(`Rate limit exceeded. Retry after ${result.retryAfter} seconds.`);
+  }
 }
 
 async function assertInstituteOperational(

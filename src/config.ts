@@ -18,6 +18,7 @@ export interface Env {
   RATE_LIMIT_KV?: any;
   ENVIRONMENT?: string;
   SKIP_REVOCATION_CHECK?: boolean | string;
+  REQUIRE_RATE_LIMIT_KV?: string;
 
   LICENSE_SIGNING_SECRET?: string;
   LICENSE_SIGNING_PRIVATE_KEY?: string;
@@ -152,6 +153,38 @@ export const RESTRICTED_ENTITLEMENTS: {
  * has not been initialized yet. Runtime authorization and pricing always read
  * dynamically from the resolved plan object rather than hardcoded tier checks.
  */
+/**
+ * Validates production environment configuration and fails closed with SECURITY_CONFIG_ERROR
+ * if required secrets are missing. This is called on every request for defense-in-depth.
+ */
+export function validateProductionConfig(env: Env): void {
+  const isProduction = env.ENVIRONMENT === 'production';
+  
+  if (!isProduction) return;
+
+  // 1. RATE_LIMIT_KV binding required when REQUIRE_RATE_LIMIT_KV === 'true'
+  const requireRateLimitKv = String(env.REQUIRE_RATE_LIMIT_KV || '').toLowerCase() === 'true';
+  if (requireRateLimitKv && !env.RATE_LIMIT_KV) {
+    throw new Error(
+      'SECURITY_CONFIG_ERROR: RATE_LIMIT_KV binding is required in production when REQUIRE_RATE_LIMIT_KV=true. Configure a KV namespace for rate limiting.'
+    );
+  }
+
+  // 2. OTP_HMAC_SECRET required for OTP security
+  if (!env.OTP_HMAC_SECRET || env.OTP_HMAC_SECRET.trim().length === 0) {
+    throw new Error(
+      'SECURITY_CONFIG_ERROR: OTP_HMAC_SECRET is required in production. Set a strong HMAC secret for OTP token signing.'
+    );
+  }
+
+  // 3. LICENSE_SIGNING_PRIVATE_KEY required for license signing
+  if (!env.LICENSE_SIGNING_PRIVATE_KEY || env.LICENSE_SIGNING_PRIVATE_KEY.trim().length === 0) {
+    throw new Error(
+      'SECURITY_CONFIG_ERROR: LICENSE_SIGNING_PRIVATE_KEY is required in production. Set LICENSE_SIGNING_PRIVATE_KEY (Ed25519 PKCS#8) in environment secrets.'
+    );
+  }
+}
+
 export const SUBSCRIPTION_PLANS: DynamicPlanDef[] = [
   {
     id: 'core99',

@@ -20,6 +20,7 @@ import { timingSafeEqualStrings } from '../subscription/payment-service';
 import {
   ALWAYS_ACCESSIBLE_ROUTES,
   GlobalFeatureOverride,
+  GlobalFeaturesDoc,
   isKnownFeatureId,
   resolveFeatureRegistry,
   updateGlobalFeatureOverrides,
@@ -33,8 +34,21 @@ import {
 } from '../subscription/announcements';
 import { nowIso } from '../utils/dates';
 import { jsonResponse } from '../utils/response';
-import { UnauthorizedError, AppError } from '../utils/errors';
+import { UnauthorizedError, AppError, ForbiddenError } from '../utils/errors';
 import { assertRequiredNumber, assertRequiredString, parseJsonBody } from '../utils/validation';
+import { createRateLimiter, rateLimitKeys } from '../utils/rate-limiter';
+
+/**
+ * Extracts and normalizes Bearer token from Authorization header.
+ * Handles case-insensitive "Bearer" prefix and trims whitespace.
+ */
+function extractBearerToken(authHeader: string | null): string | null {
+  if (!authHeader) return null;
+  const parts = authHeader.trim().split(/\s+/);
+  if (parts.length !== 2) return null;
+  if (parts[0].toLowerCase() !== 'bearer') return null;
+  return parts[1].trim();
+}
 
 async function authenticateAdmin(request: Request, env: Env, firestore: FirestoreClient) {
   const authHeader = request.headers.get('Authorization');
@@ -45,13 +59,14 @@ async function authenticateAdmin(request: Request, env: Env, firestore: Firestor
     const expectedKey = env.ADMIN_API_KEY.trim();
     const serverAdminUid = env.ADMIN_ID || env.ADMIN_UID || env.ADMIN_BOOTSTRAP_UID || 'node_admin_server';
     if (apiKeyHeader && timingSafeEqualStrings(apiKeyHeader.trim(), expectedKey)) {
+      // Apply admin rate limiting for API key auth
+      await applyAdminRateLimit(env, serverAdminUid);
       return { uid: serverAdminUid, role: 'admin' };
     }
-    if (
-      authHeader &&
-      authHeader.startsWith('Bearer ') &&
-      timingSafeEqualStrings(authHeader.substring(7).trim(), expectedKey)
-    ) {
+    // Normalize Bearer auth header: case-insensitive "Bearer" prefix, trim spaces
+    const bearerToken = extractBearerToken(authHeader);
+    if (bearerToken && timingSafeEqualStrings(bearerToken, expectedKey)) {
+      await applyAdminRateLimit(env, serverAdminUid);
       return { uid: serverAdminUid, role: 'admin' };
     }
   }
@@ -65,10 +80,21 @@ async function authenticateAdmin(request: Request, env: Env, firestore: Firestor
   const user = await verifyFirebaseIdToken(token, env.FIREBASE_PROJECT_ID, env);
   await verifyAdminUser(user.uid, env, firestore);
 
+  // Apply admin rate limiting using verified UID
+  await applyAdminRateLimit(env, user.uid);
+
   return user;
 }
 
-async function withAdminIdempotency<T>(
+async function applyAdminRateLimit(env: Env, adminUid: string): Promise<void> {
+  const rateLimit = createRateLimiter(env, 'admin');
+  const result = await rateLimit(new Request('http://internal'), () => `uid:${adminUid}`);
+  if (!result.allowed) {
+    throw new ForbiddenError(`Rate limit exceeded. Retry after ${result.retryAfter} seconds.`);
+  }
+}
+
+export async function withAdminIdempotency<T>(
   request: Request,
   bodyKey: string | undefined,
   firestore: FirestoreClient,
@@ -85,17 +111,19 @@ async function withAdminIdempotency<T>(
   if (idempotencyKey && idempotencyKey.trim().length > 0) {
     const trimmedKey = idempotencyKey.trim();
     const cacheKey = `admin_idempotency/${adminUid}_${trimmedKey}`;
-    const cached = await firestore.getDocument<{ result?: T }>(cacheKey);
+    const cached = await firestore.getDocument<{ result?: T; expiresAt?: string }>(cacheKey);
     if (cached?.result) {
       return jsonResponse({ success: true, data: cached.result, idempotentReplay: true }, 200, origin);
     }
     const result = await action();
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(); // 24-hour TTL
     await firestore.setDocument(cacheKey, {
       adminUid,
       idempotencyKey: trimmedKey,
       ...metadata,
       result,
       createdAt: new Date().toISOString(),
+      expiresAt,
     });
     return jsonResponse({ success: true, data: result }, 200, origin);
   }
@@ -532,6 +560,57 @@ export async function handleAdminUpdateFeatures(
       success: true,
       features,
       message: 'Global feature registry updated successfully',
+    },
+    200,
+    origin
+  );
+}
+
+export async function handleAdminDeleteFeatureOverride(
+  request: Request,
+  featureId: string,
+  env: Env,
+  firestore: FirestoreClient,
+  origin: string | null = null
+): Promise<Response> {
+  const admin = await authenticateAdmin(request, env, firestore);
+
+  if (!isKnownFeatureId(featureId)) {
+    throw new AppError(`Unknown feature ID: ${featureId}`, 400, 'INVALID_FEATURE_ID');
+  }
+
+  const existingDoc = await firestore
+    .getDocument<GlobalFeaturesDoc>('system_config/features')
+    .catch(() => null);
+  
+  const previousValue = existingDoc?.features?.[featureId] || {};
+  const merged = { ...(existingDoc?.features || {}) };
+  
+  // Remove the override for this feature (reset to canonical defaults)
+  delete merged[featureId];
+
+  await firestore.setDocument('system_config/features', {
+    features: merged,
+    updatedAt: nowIso(),
+    updatedBy: admin.uid,
+  });
+
+  await firestore.createDocument('audit_logs', crypto.randomUUID(), {
+    action: 'GLOBAL_FEATURE_OVERRIDE_DELETED',
+    operator: admin.uid,
+    target: 'system_config/features',
+    featureId,
+    previousValue,
+    newValue: null,
+    createdAt: nowIso(),
+  });
+
+  const features = await resolveFeatureRegistry(firestore);
+  return jsonResponse(
+    {
+      success: true,
+      features,
+      message: `Feature override for "${featureId}" deleted, reset to defaults`,
     },
     200,
     origin

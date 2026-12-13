@@ -98,6 +98,16 @@ export function fromFirestoreDoc(doc: { name?: string; updateTime?: string; fiel
   return res;
 }
 
+export interface FirestoreFilter {
+  field: string;
+  op: 'EQUAL' | 'GREATER_THAN' | 'LESS_THAN_OR_EQUAL' | 'IN' | 'NOT_IN' | 'ARRAY_CONTAINS' | 'ARRAY_CONTAINS_ANY';
+  value: unknown;
+}
+
+export interface FirestoreOrFilter {
+  or: FirestoreFilter[];
+}
+
 export class FirestoreClient {
   private env: Env;
   private baseUrl: string;
@@ -209,7 +219,7 @@ export class FirestoreClient {
     return fromFirestoreDoc(result);
   }
 
-  async runQuery(collectionId: string, filters?: { field: string; op: 'EQUAL' | 'GREATER_THAN' | 'LESS_THAN_OR_EQUAL'; value: unknown }[], limit = 100): Promise<Record<string, unknown>[]> {
+  async runQuery(collectionId: string, filters?: { field: string; op: 'EQUAL' | 'GREATER_THAN' | 'LESS_THAN_OR_EQUAL' | 'IN' | 'NOT_IN' | 'ARRAY_CONTAINS' | 'ARRAY_CONTAINS_ANY'; value: unknown }[], limit = 100): Promise<Record<string, unknown>[]> {
     const url = `https://firestore.googleapis.com/v1/projects/${this.env.FIREBASE_PROJECT_ID}/databases/(default)/documents:runQuery`;
 
     const structuredQuery: Record<string, unknown> = {
@@ -218,25 +228,56 @@ export class FirestoreClient {
     };
 
     if (filters && filters.length > 0) {
-      if (filters.length === 1) {
-        structuredQuery.where = {
-          fieldFilter: {
-            field: { fieldPath: filters[0].field },
-            op: filters[0].op,
-            value: toFirestoreValue(filters[0].value),
-          },
-        };
+      const validFilters = filters.filter((f) => {
+        const supportedOps = ['EQUAL', 'GREATER_THAN', 'LESS_THAN_OR_EQUAL', 'IN', 'NOT_IN', 'ARRAY_CONTAINS', 'ARRAY_CONTAINS_ANY'];
+        return supportedOps.includes(f.op);
+      });
+
+      if (validFilters.length === 1) {
+        const f = validFilters[0];
+        if (f.op === 'IN' || f.op === 'NOT_IN' || f.op === 'ARRAY_CONTAINS' || f.op === 'ARRAY_CONTAINS_ANY') {
+          // For IN/NOT_IN/ARRAY_CONTAINS/ARRAY_CONTAINS_ANY, value must be an array
+          const arrValue = Array.isArray(f.value) ? f.value : [f.value];
+          structuredQuery.where = {
+            fieldFilter: {
+              field: { fieldPath: f.field },
+              op: f.op,
+              value: toFirestoreValue(arrValue),
+            },
+          };
+        } else {
+          structuredQuery.where = {
+            fieldFilter: {
+              field: { fieldPath: f.field },
+              op: f.op,
+              value: toFirestoreValue(f.value),
+            },
+          };
+        }
       } else {
-        structuredQuery.where = {
-          compositeFilter: {
-            op: 'AND',
-            filters: filters.map((f) => ({
+        const mappedFilters = validFilters.map((f) => {
+          if (f.op === 'IN' || f.op === 'NOT_IN' || f.op === 'ARRAY_CONTAINS' || f.op === 'ARRAY_CONTAINS_ANY') {
+            const arrValue = Array.isArray(f.value) ? f.value : [f.value];
+            return {
               fieldFilter: {
                 field: { fieldPath: f.field },
                 op: f.op,
-                value: toFirestoreValue(f.value),
+                value: toFirestoreValue(arrValue),
               },
-            })),
+            };
+          }
+          return {
+            fieldFilter: {
+              field: { fieldPath: f.field },
+              op: f.op,
+              value: toFirestoreValue(f.value),
+            },
+          };
+        });
+        structuredQuery.where = {
+          compositeFilter: {
+            op: 'AND',
+            filters: mappedFilters,
           },
         };
       }
@@ -260,6 +301,31 @@ export class FirestoreClient {
       }
     }
     return results;
+  }
+
+  /**
+   * Safe OR filter support: executes multiple queries and merges results (Firestore doesn't support OR natively across fields).
+   * Use for simple cases where you need fieldA IN [...] OR fieldB IN [...].
+   * Results are deduplicated by document ID.
+   */
+  async runOrQuery(
+    collectionId: string,
+    orFilters: Array<{ field: string; op: 'IN' | 'ARRAY_CONTAINS_ANY'; value: unknown[] }>,
+    limit = 100
+  ): Promise<Record<string, unknown>[]> {
+    const allResults = new Map<string, Record<string, unknown>>();
+    
+    for (const filter of orFilters) {
+      const results = await this.runQuery(collectionId, [filter], limit);
+      for (const doc of results) {
+        const id = (doc._id || doc.id) as string | undefined;
+        if (id && !allResults.has(id)) {
+          allResults.set(id, doc);
+        }
+      }
+    }
+    
+    return Array.from(allResults.values()).slice(0, limit);
   }
 
   async commitBatchWrites(

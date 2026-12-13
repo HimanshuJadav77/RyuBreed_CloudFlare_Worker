@@ -111,10 +111,12 @@ async function getCryptoKey(jwk: JwkKey): Promise<CryptoKey> {
  * STRICTLY FAILS CLOSED on API/network error to guarantee security.
  */
 async function checkUserRevocation(env: Env, uid: string, authTime?: number): Promise<void> {
-  // Explicitly allow skipping revocation checks only in test mode or with test project credentials
+  // Explicitly allow skipping revocation checks ONLY when BOTH conditions are met:
+  // 1. SKIP_REVOCATION_CHECK === 'true' (explicit string, not boolean true)
+  // 2. FIREBASE_PROJECT_ID === 'test-project-id' (explicit test project)
   const isTestBypass =
-    (env.ENVIRONMENT === 'test' || env.FIREBASE_PROJECT_ID === 'test-project-id') &&
-    (env.SKIP_REVOCATION_CHECK === true || env.SKIP_REVOCATION_CHECK === 'true');
+    env.SKIP_REVOCATION_CHECK === 'true' &&
+    env.FIREBASE_PROJECT_ID === 'test-project-id';
   if (isTestBypass) {
     return;
   }

@@ -2,7 +2,7 @@ import { Env } from '../config';
 
 /**
  * Rate limiter using Cloudflare KV for distributed rate limiting.
- * Falls back to in-memory map if KV not configured (development only).
+ * In production, RATE_LIMIT_KV is REQUIRED. In-memory fallback is ONLY for development/test.
  */
 
 interface RateLimitConfig {
@@ -27,13 +27,27 @@ const DEFAULT_LIMITS: Record<string, RateLimitConfig> = {
 let memoryStore = new Map<string, RateLimitInfo>();
 const MEMORY_STORE_MAX_SIZE = 10000;
 
+function isProduction(env: Env): boolean {
+  const envValue = String(env.ENVIRONMENT || '');
+  const isProd = envValue === 'production' ||
+         (env.FIREBASE_PROJECT_ID && env.FIREBASE_PROJECT_ID !== 'test-project-id' && envValue !== 'test' && envValue !== 'development');
+  return Boolean(isProd);
+}
+
 /**
  * Creates a rate limiter middleware for Cloudflare Worker.
- * Uses KV namespace if available (via env.RATE_LIMIT_KV), otherwise in-memory.
+ * Uses KV namespace (via env.RATE_LIMIT_KV). In production, KV is REQUIRED.
+ * In development/test, falls back to in-memory store if KV not configured.
  */
 export function createRateLimiter(env: Env, category: keyof typeof DEFAULT_LIMITS = 'public') {
   const config = DEFAULT_LIMITS[category];
-  const kv = env.RATE_LIMIT_KV; // Optional KV namespace binding
+  const kv = env.RATE_LIMIT_KV;
+  const prod = isProduction(env);
+  const requireKv = prod && String((env as unknown as Record<string, unknown>).REQUIRE_RATE_LIMIT_KV || '').toLowerCase() === 'true';
+
+  if (requireKv && !kv) {
+    throw new Error('SECURITY_CONFIG_ERROR: RATE_LIMIT_KV binding is required in production. Configure a KV namespace for rate limiting.');
+  }
 
   return async function rateLimit(
     request: Request,
@@ -52,7 +66,8 @@ export function createRateLimiter(env: Env, category: keyof typeof DEFAULT_LIMIT
           info = stored;
         }
       } catch (e) {
-        console.warn('Rate limiter KV read failed, falling back to memory:', e);
+        console.warn('Rate limiter KV read failed:', e);
+        if (requireKv) throw e;
       }
     } else {
       info = memoryStore.get(key);
@@ -87,6 +102,7 @@ export function createRateLimiter(env: Env, category: keyof typeof DEFAULT_LIMIT
         await kv.put(key, JSON.stringify(info), { expirationTtl: Math.ceil(config.windowMs / 1000) + 10 });
       } catch (e) {
         console.warn('Rate limiter KV write failed:', e);
+        if (requireKv) throw e;
       }
     } else {
       // Clean up old entries if memory store too large
@@ -148,6 +164,9 @@ export const rateLimitKeys = {
       return 'tok:' + token.slice(-16) + ':' + rateLimitKeys.byIp(request);
     }
     return rateLimitKeys.byIp(request);
+  },
+  byVerifiedUid: (uid: string) => {
+    return `uid:${uid}`;
   },
   byInstituteId: (request: Request, instituteId?: string) => {
     if (instituteId) {

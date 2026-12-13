@@ -1,4 +1,4 @@
-import { Env, FEATURE_KEYS, SCREEN_KEYS, SUBSCRIPTION_PLANS, DEFAULT_TRIAL_DAYS } from './config';
+import { Env, FEATURE_KEYS, SCREEN_KEYS, SUBSCRIPTION_PLANS, DEFAULT_TRIAL_DAYS, validateProductionConfig } from './config';
 import {
   resolveAppConfig,
   updateAppConfig,
@@ -10,6 +10,9 @@ import {
   previewAnnouncementAudience,
   processDueAnnouncements,
   saveAnnouncement,
+  resolveMatchedInstitutesPaginated,
+  resolveInstituteFcmTokens,
+  AnnouncementTargetTypeValues,
 } from './subscription/announcements';
 import {
   CANONICAL_FEATURES,
@@ -36,10 +39,14 @@ import {
   hexToBytes,
   verifySignatureConstantTime,
 } from './subscription/payment-service';
+import { signLicensePayload, verifySignedLicenseEnvelope } from './subscription/license-signer';
+import { createRateLimiter, rateLimitKeys } from './utils/rate-limiter';
+import { withAdminIdempotency } from './routes/admin-routes';
 import { ExpiryService } from './subscription/expiry-service';
 import { AdminService } from './admin/admin-service';
 import { AnalyticsService } from './admin/analytics-service';
 import { handleCors, resolveCorsOrigin, errorResponse } from './utils/response';
+import { AppError } from './utils/errors';
 import { handleHealth, handlePlans, handleFeatures, handlePublicAppConfig } from './routes/public-routes';
 import {
   handleSendOtp,
@@ -91,6 +98,7 @@ import {
   handleAdminTriggerExpiry,
   handleAdminGetFeatures,
   handleAdminUpdateFeatures,
+  handleAdminDeleteFeatureOverride,
   handleAdminUpdateInstituteRestrictions,
   handleAdminCreateInstitute,
   handleAdminUpdateInstitute,
@@ -109,10 +117,30 @@ import {
   handleAdminPreviewAnnouncement,
   handleAdminDeleteAnnouncement,
 } from './routes/admin-routes';
-import { createRateLimiter, rateLimitKeys } from './utils/rate-limiter';
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    // Fail-closed production config validation (runs on every request for defense-in-depth)
+    try {
+      validateProductionConfig(env);
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      console.error('[SECURITY_CONFIG_ERROR]', error.message);
+      return new Response(
+        JSON.stringify({
+          success: false,
+          error: {
+            code: 'SECURITY_CONFIG_ERROR',
+            message: error.message,
+          },
+        }),
+        {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        }
+      );
+    }
+
     const allowedOriginsConfig = env.ALLOWED_ORIGINS || env.PUBLIC_APP_ORIGIN;
     const cors = resolveCorsOrigin(request, allowedOriginsConfig);
 
@@ -143,6 +171,37 @@ export default {
     const path = url.pathname.replace(/\/+$/, '') || '/';
     const method = request.method.toUpperCase();
 
+    // 3b. Early webhook signature verification for /subscription/webhook (before rate limiting)
+    // This ensures invalid signatures are rejected without consuming rate limit quota
+    if (path === '/subscription/webhook' && method === 'POST') {
+      const signatureHeader =
+        request.headers.get('X-Razorpay-Signature') ||
+        request.headers.get('x-razorpay-signature');
+      const webhookSecret = env.RAZORPAY_WEBHOOK_SECRET;
+      if (!webhookSecret || webhookSecret.trim().length === 0) {
+        return errorResponse(new Error('Razorpay webhook secret not configured'), allowOrigin);
+      }
+      if (!signatureHeader) {
+        return errorResponse(new AppError('Missing X-Razorpay-Signature header', 400), allowOrigin);
+      }
+      const rawBody = await request.text();
+      const encoder = new TextEncoder();
+      const keyData = encoder.encode(webhookSecret);
+      const key = await crypto.subtle.importKey(
+        'raw',
+        keyData,
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['sign']
+      );
+      const signatureBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(rawBody));
+      if (!verifySignatureConstantTime(signatureBuffer, signatureHeader)) {
+        return errorResponse(new AppError('Invalid webhook signature', 400, 'INVALID_WEBHOOK_SIGNATURE'), allowOrigin);
+      }
+      // Re-create request with consumed body for downstream handler
+      request = new Request(request, { body: rawBody });
+    }
+
     // 3. Request Body Size Enforcement (1MB max payload to prevent DoS)
     const MAX_BODY_SIZE = 1024 * 1024;
     const contentLength = request.headers.get('content-length');
@@ -166,22 +225,21 @@ export default {
     }
 
     // 4. Category-specific rate limiting
+    // Note: For authenticated routes (/admin/*, /subscription/*, /backup/*), rate limiting is applied
+    // AFTER JWT verification in the respective route handlers using verified UID.
+    // Here we only rate limit public/unauthenticated endpoints.
     let rateLimitResult: { allowed: boolean; headers: Record<string, string>; retryAfter?: number };
     if (path.startsWith('/auth/otp/')) {
       rateLimitResult = await createRateLimiter(env, 'otp')(request, rateLimitKeys.byIp);
     } else if (path.startsWith('/auth/')) {
       rateLimitResult = await createRateLimiter(env, 'auth')(request, rateLimitKeys.byIp);
-    } else if (path.startsWith('/admin/')) {
-      rateLimitResult = await createRateLimiter(env, 'admin')(request, rateLimitKeys.byUserId);
     } else if (path === '/subscription/webhook') {
       rateLimitResult = await createRateLimiter(env, 'subscription')(request, rateLimitKeys.byIp);
-    } else if (
-      (path.startsWith('/subscription/') &&
-        path !== '/subscription/plans' &&
-        path !== '/subscription/features') ||
-      path.startsWith('/backup/')
-    ) {
-      rateLimitResult = await createRateLimiter(env, 'subscription')(request, rateLimitKeys.byUserId);
+    } else if (path === '/subscription/plans' || path === '/subscription/features') {
+      rateLimitResult = await createRateLimiter(env, 'public')(request, rateLimitKeys.byIp);
+    } else if (path.startsWith('/admin/') || path.startsWith('/subscription/') || path.startsWith('/backup/')) {
+      // Skip top-level rate limiting; applied after auth in route handlers
+      rateLimitResult = { allowed: true, headers: {}, retryAfter: undefined };
     } else {
       rateLimitResult = await createRateLimiter(env, 'public')(request, rateLimitKeys.byIp);
     }
@@ -405,6 +463,12 @@ export default {
       if (path === '/admin/features' && method === 'POST') {
         return await handleAdminUpdateFeatures(request, env, firestore, allowOrigin);
       }
+      if (path.startsWith('/admin/features/') && method === 'DELETE') {
+        const featureId = decodeURIComponent(path.substring('/admin/features/'.length));
+        if (featureId && !featureId.includes('/')) {
+          return await handleAdminDeleteFeatureOverride(request, featureId, env, firestore, allowOrigin);
+        }
+      }
       if (path === '/admin/institutes/restrictions' && method === 'POST') {
         return await handleAdminUpdateInstituteRestrictions(request, env, firestore, allowOrigin);
       }
@@ -513,4 +577,12 @@ export {
   OTP_MAX_ATTEMPTS,
   generateNumericOtp,
   hashOtp,
+  validateProductionConfig,
+  resolveMatchedInstitutesPaginated,
+  resolveInstituteFcmTokens,
+  signLicensePayload,
+  verifySignedLicenseEnvelope,
+  createRateLimiter,
+  withAdminIdempotency,
+  AnnouncementTargetTypeValues,
 };

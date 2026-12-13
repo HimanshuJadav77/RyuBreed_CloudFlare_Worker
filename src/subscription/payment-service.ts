@@ -132,6 +132,10 @@ export class PaymentService {
     const amountInSmallestUnit = Math.round(effectivePrice * 100);
     const authHeader = btoa(`${this.env.RAZORPAY_KEY_ID}:${this.env.RAZORPAY_KEY_SECRET}`);
 
+    // Generate collision-resistant receipt ID: <=40 chars, prefixed, UUID-based
+    // Format: rcpt_<8-char-institute>_<12-char-uuid> = ~25 chars total
+    const receiptId = `rcpt_${instituteId.substring(0, 8)}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+
     const res = await fetch('https://api.razorpay.com/v1/orders', {
       method: 'POST',
       headers: {
@@ -141,7 +145,7 @@ export class PaymentService {
       body: JSON.stringify({
         amount: amountInSmallestUnit,
         currency,
-        receipt: `rcpt_${instituteId.substring(0, 8)}_${Date.now()}`,
+        receipt: receiptId,
         notes: {
           instituteId,
           planId: plan.id,
@@ -239,7 +243,8 @@ export class PaymentService {
       throw new AppError('Invalid payment signature verification failed', 400, 'INVALID_SIGNATURE');
     }
 
-    const idempotencyKey = params.idempotencyKey || `pay_${paymentId}`;
+    // Derive idempotency key from paymentId + orderId if not provided (Razorpay guarantees unique pair)
+    const idempotencyKey = params.idempotencyKey || `pay_${paymentId}_${orderId}`;
     const idempotencyDocPath = `subscription_idempotency/${instituteId}_${idempotencyKey}`;
 
     // Check scoped idempotency cache with parameter binding validation
@@ -249,20 +254,41 @@ export class PaymentService {
       orderId: string;
       instituteId: string;
       planId: string;
+      amount: number;
+      currency: string;
       createdAt: string;
     }>(idempotencyDocPath);
 
     if (cachedIdempotency) {
       // Validate that stored parameters match incoming request exactly BEFORE checking result
+      // Core identity parameters (always validated)
       if (
         cachedIdempotency.paymentId !== paymentId ||
         cachedIdempotency.orderId !== orderId ||
         cachedIdempotency.instituteId !== instituteId ||
-        (cachedIdempotency.planId && cachedIdempotency.planId !== plan.id)
+        cachedIdempotency.planId !== plan.id
       ) {
         throw new ConflictError(
-          'Idempotency key reuse detected with mismatched payment parameters'
+          'Idempotency key reuse detected with mismatched payment parameters (order_id/payment_id/instituteId/planId)'
         );
+      }
+      // Optional: validate amount/currency only if present in cached document
+      if (cachedIdempotency.amount !== undefined) {
+        const isAnnualOrder = Boolean(cachedIdempotency.result?.isAnnual);
+        const expectedPrice = isAnnualOrder ? (plan.annualPrice || plan.price * 12) : plan.price;
+        if (cachedIdempotency.amount !== expectedPrice) {
+          throw new ConflictError(
+            'Idempotency key reuse detected with mismatched payment amount'
+          );
+        }
+      }
+      if (cachedIdempotency.currency !== undefined) {
+        const expectedCurrency = (plan.currency || 'INR').toUpperCase();
+        if (cachedIdempotency.currency !== expectedCurrency) {
+          throw new ConflictError(
+            'Idempotency key reuse detected with mismatched payment currency'
+          );
+        }
       }
       if (cachedIdempotency.result) {
         return cachedIdempotency.result;
@@ -328,6 +354,11 @@ export class PaymentService {
     };
 
     // Concurrency-safe atomic commit with existence precondition on subscription_payments/${paymentId}
+    // Use cached idempotency isAnnual if available, otherwise fall back to orderDoc
+    const finalIsAnnualOrder = Boolean(cachedIdempotency?.result?.isAnnual ?? orderDoc?.isAnnual ?? false);
+    const finalExpectedPrice = finalIsAnnualOrder ? (plan.annualPrice || plan.price * 12) : plan.price;
+    const finalCurrency = (orderDoc?.currency || plan.currency || 'INR').toUpperCase();
+
     try {
       await this.firestore.commitBatchWrites([
         {
@@ -341,9 +372,9 @@ export class PaymentService {
               razorpayPaymentId: paymentId,
               planId: plan.id,
               planVersion: plan.version,
-              amount: expectedPrice,
-              isAnnual: isAnnualOrder,
-              currency,
+              amount: finalExpectedPrice,
+              isAnnual: finalIsAnnualOrder,
+              currency: finalCurrency,
               status: 'captured',
               subscriptionId,
               verifiedAt: nowIso(),
@@ -361,9 +392,9 @@ export class PaymentService {
               planVersion: plan.version,
               planName: plan.name,
               planSnapshot: plan,
-              amount: expectedPrice,
-              isAnnual: isAnnualOrder,
-              currency,
+              amount: finalExpectedPrice,
+              isAnnual: finalIsAnnualOrder,
+              currency: finalCurrency,
               currencySymbol: plan.currencySymbol,
               status: 'active',
               startAt: startAt.toISOString(),
@@ -446,7 +477,10 @@ export class PaymentService {
               orderId,
               instituteId,
               planId: plan.id,
+              amount: finalExpectedPrice,
+              currency: finalCurrency,
               createdAt: nowIso(),
+              expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(), // 24-hour TTL
             },
           },
         },
@@ -518,6 +552,27 @@ export class PaymentService {
       const planId = paymentEntity?.notes?.planId || orderEntity?.notes?.planId || '';
 
       if (paymentId && orderId && instituteId) {
+        // Use same idempotency key derivation as verifyPayment: pay_${paymentId}_${orderId}
+        const idempotencyKey = `pay_${paymentId}_${orderId}`;
+        const idempotencyDocPath = `subscription_idempotency/${instituteId}_${idempotencyKey}`;
+
+        // Check idempotency cache first (converges with client verifyPayment)
+        const cachedIdempotency = await this.firestore.getDocument<{
+          result: Record<string, unknown>;
+          paymentId: string;
+          orderId: string;
+          instituteId: string;
+          planId: string;
+          amount: number;
+          currency: string;
+          createdAt: string;
+        }>(idempotencyDocPath);
+
+        if (cachedIdempotency?.result) {
+          // Already processed via client or previous webhook - return success
+          return { success: true, event: event.event, received: true, idempotentReplay: true };
+        }
+
         const existingPayment = await this.firestore.getDocument(`subscription_payments/${paymentId}`);
         if (!existingPayment) {
           const plans = await this.getAllPlans();
@@ -548,6 +603,16 @@ export class PaymentService {
           const endAt = addDays(startAt, durationDays);
           const subscriptionId = `sub_${instituteId}_${Date.now()}`;
           const licenseKey = `LIC-PAID-${plan.id.toUpperCase()}-${Date.now().toString().slice(-6)}`;
+
+          const result = {
+            success: true,
+            configured: true,
+            subscriptionId,
+            licenseKey,
+            planId: plan.id,
+            status: 'active',
+            validUntil: endAt.toISOString(),
+          };
 
           await this.firestore.commitBatchWrites([
             {
@@ -639,6 +704,36 @@ export class PaymentService {
                   'validUntil',
                   'updatedAt',
                 ],
+              },
+            },
+            {
+              update: {
+                name: `subscription_audit_logs/log_${Date.now()}`,
+                fields: {
+                  action: 'PAYMENT_VERIFIED_SUBSCRIPTION_ACTIVATED',
+                  instituteId,
+                  performedBy: 'webhook',
+                  oldValue: 'pending_or_trial',
+                  newValue: `active_${plan.id}`,
+                  reason: `Razorpay webhook payment captured: ${paymentId}`,
+                  timestamp: nowIso(),
+                },
+              },
+            },
+            {
+              update: {
+                name: idempotencyDocPath,
+                fields: {
+                  result,
+                  paymentId,
+                  orderId,
+                  instituteId,
+                  planId: plan.id,
+                  amount: effectivePrice,
+                  currency,
+                  createdAt: nowIso(),
+                  expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(), // 24-hour TTL
+                },
               },
             },
           ]);

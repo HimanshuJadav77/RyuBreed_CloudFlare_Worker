@@ -303,13 +303,14 @@ test('Streamed Request Body Size Enforcement: Streaming payload exceeding 1MB wi
   assert.equal(json.error.code, 'PAYLOAD_TOO_LARGE');
 });
 
-test('Fail-Closed Authentication: Missing Firebase credentials in production environment throws 401 Unauthorized', async () => {
+test('Fail-Closed Config: Missing Firebase credentials + missing secrets in production throws SECURITY_CONFIG_ERROR', async () => {
   const prodEnvWithoutCreds = {
     ...mockEnv,
     ENVIRONMENT: 'production',
     FIREBASE_CLIENT_EMAIL: '',
     FIREBASE_PRIVATE_KEY: '',
     SKIP_REVOCATION_CHECK: false,
+    // Missing required secrets: OTP_HMAC_SECRET, LICENSE_SIGNING_PRIVATE_KEY, REQUIRE_RATE_LIMIT_KV without KV
   };
 
   const req = new Request('https://api.ryubreed.com/subscription/status', {
@@ -320,10 +321,10 @@ test('Fail-Closed Authentication: Missing Firebase credentials in production env
   });
 
   const res = await worker.fetch(req, prodEnvWithoutCreds, {});
-  assert.equal(res.status, 401);
+  assert.equal(res.status, 500);
   const json = await res.json();
   assert.equal(json.success, false);
-  assert.equal(json.error.code, 'UNAUTHORIZED');
+  assert.equal(json.error.code, 'SECURITY_CONFIG_ERROR');
 });
 
 test('Health Check: GET /health returns dependency health check with firestore status up', async () => {

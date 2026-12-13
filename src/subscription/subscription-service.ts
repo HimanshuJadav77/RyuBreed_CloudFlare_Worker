@@ -88,22 +88,54 @@ export class SubscriptionService {
     instituteId: string,
     appVersion?: string | null
   ): Promise<AuthoritativeSubscriptionStatus> {
-    const institute = await this.firestore.getDocument<{
-      name?: string;
-      email?: string;
-      ownerUid?: string;
-      trialUsed?: boolean;
-      trialStartedAt?: string;
-      trialEndsAt?: string;
-      subscriptionStatus?: string;
-      activeSubscriptionId?: string | null;
-      planTier?: string;
-      licenseKey?: string;
-      backupOpsDate?: string;
-      backupOpsCount?: number;
-      restrictedFeatures?: Record<string, unknown>;
-      accountStatus?: string;
-    }>(`institutes/${instituteId}`);
+    // Parallelize independent Firestore reads for performance
+    const [
+      institute,
+      trialDoc,
+      activeSubDoc,
+      currentLicenseDoc,
+    ] = await Promise.all([
+      this.firestore.getDocument<{
+        name?: string;
+        email?: string;
+        ownerUid?: string;
+        trialUsed?: boolean;
+        trialStartedAt?: string;
+        trialEndsAt?: string;
+        subscriptionStatus?: string;
+        activeSubscriptionId?: string | null;
+        planTier?: string;
+        licenseKey?: string;
+        backupOpsDate?: string;
+        backupOpsCount?: number;
+        restrictedFeatures?: Record<string, unknown>;
+        accountStatus?: string;
+      }>(`institutes/${instituteId}`),
+      this.firestore.getDocument<{ trialId?: string; planId?: string; planSnapshot?: Record<string, unknown> }>(`subscription_trials/${instituteId}`).catch(() => null),
+      (async () => {
+        const inst = await this.firestore.getDocument<{ activeSubscriptionId?: string | null }>(`institutes/${instituteId}`).catch(() => null);
+        if (!inst?.activeSubscriptionId) return null;
+        return this.firestore.getDocument<{
+          planId?: string;
+          status?: string;
+          startAt?: string;
+          endAt?: string;
+          licenseKey?: string;
+          revokedReason?: string;
+          cancellationReason?: string;
+          revokedAt?: string;
+          cancelledAt?: string;
+          planSnapshot?: Record<string, unknown>;
+        }>(`subscriptions/${inst.activeSubscriptionId}`).catch(() => null);
+      })(),
+      this.firestore.getDocument<{
+        planId?: string;
+        status?: string;
+        activatedAt?: string;
+        validUntil?: string;
+        licenseKey?: string;
+      }>(`institutes/${instituteId}/license/current`).catch(() => null),
+    ]);
 
     if (!institute) {
       throw new NotFoundError(`Institute with ID ${instituteId} not found`);
@@ -130,43 +162,23 @@ export class SubscriptionService {
     let cancelledAt: string | null = null;
 
     // Also inspect trial ledger / email claim if available to prevent repeat trial bypass
-    if (!trialUsed) {
-      const trialDoc = await this.firestore
-        .getDocument<{ trialId?: string }>(`subscription_trials/${instituteId}`)
-        .catch(() => null);
-      if (trialDoc) {
-        trialUsed = true;
-      }
+    if (!trialUsed && trialDoc) {
+      trialUsed = true;
     }
 
     // Check active subscription record
-    if (institute.activeSubscriptionId) {
-      const sub = await this.firestore.getDocument<{
-        planId?: string;
-        status?: string;
-        startAt?: string;
-        endAt?: string;
-        licenseKey?: string;
-        revokedReason?: string;
-        cancellationReason?: string;
-        revokedAt?: string;
-        cancelledAt?: string;
-        planSnapshot?: Record<string, unknown>;
-      }>(`subscriptions/${institute.activeSubscriptionId}`).catch(() => null);
-
-      if (sub) {
-        planId = sub.planId || planId;
-        status = (sub.status as AuthoritativeSubscriptionStatus['status']) || status;
-        startAt = sub.startAt || null;
-        endAt = sub.endAt || null;
-        licenseKey = sub.licenseKey || licenseKey;
-        revokedReason = typeof sub.revokedReason === 'string' ? sub.revokedReason : null;
-        cancellationReason = typeof sub.cancellationReason === 'string' ? sub.cancellationReason : null;
-        revokedAt = typeof sub.revokedAt === 'string' ? sub.revokedAt : null;
-        cancelledAt = typeof sub.cancelledAt === 'string' ? sub.cancelledAt : null;
-        if (sub.planSnapshot && typeof sub.planSnapshot === 'object') {
-          storedPlanSnapshot = normalizePlanDef(sub.planSnapshot);
-        }
+    if (activeSubDoc) {
+      planId = activeSubDoc.planId || planId;
+      status = (activeSubDoc.status as AuthoritativeSubscriptionStatus['status']) || status;
+      startAt = activeSubDoc.startAt || null;
+      endAt = activeSubDoc.endAt || null;
+      licenseKey = activeSubDoc.licenseKey || licenseKey;
+      revokedReason = typeof activeSubDoc.revokedReason === 'string' ? activeSubDoc.revokedReason : null;
+      cancellationReason = typeof activeSubDoc.cancellationReason === 'string' ? activeSubDoc.cancellationReason : null;
+      revokedAt = typeof activeSubDoc.revokedAt === 'string' ? activeSubDoc.revokedAt : null;
+      cancelledAt = typeof activeSubDoc.cancelledAt === 'string' ? activeSubDoc.cancelledAt : null;
+      if (activeSubDoc.planSnapshot && typeof activeSubDoc.planSnapshot === 'object') {
+        storedPlanSnapshot = normalizePlanDef(activeSubDoc.planSnapshot);
       }
     }
 
@@ -200,24 +212,14 @@ export class SubscriptionService {
 
     // Fallback: Check current license doc if sub doc did not supply valid dates/plan
     if (!endAt || !planId) {
-      const currentLicense = await this.firestore
-        .getDocument<{
-          planId?: string;
-          status?: string;
-          activatedAt?: string;
-          validUntil?: string;
-          licenseKey?: string;
-        }>(`institutes/${instituteId}/license/current`)
-        .catch(() => null);
-
-      if (currentLicense) {
-        planId = currentLicense.planId || planId;
-        if (currentLicense.status && status !== 'revoked') {
-          status = currentLicense.status as AuthoritativeSubscriptionStatus['status'];
+      if (currentLicenseDoc) {
+        planId = currentLicenseDoc.planId || planId;
+        if (currentLicenseDoc.status && status !== 'revoked') {
+          status = currentLicenseDoc.status as AuthoritativeSubscriptionStatus['status'];
         }
-        startAt = startAt || currentLicense.activatedAt || null;
-        endAt = endAt || currentLicense.validUntil || null;
-        licenseKey = licenseKey || currentLicense.licenseKey || null;
+        startAt = startAt || currentLicenseDoc.activatedAt || null;
+        endAt = endAt || currentLicenseDoc.validUntil || null;
+        licenseKey = licenseKey || currentLicenseDoc.licenseKey || null;
       }
     }
 
@@ -225,11 +227,6 @@ export class SubscriptionService {
       startAt = institute.trialStartedAt || null;
       endAt = institute.trialEndsAt || null;
       if (!planId) {
-        const trialDoc = await this.firestore
-          .getDocument<{ planId?: string; planSnapshot?: Record<string, unknown> }>(
-            `subscription_trials/${instituteId}`
-          )
-          .catch(() => null);
         if (trialDoc?.planId) planId = trialDoc.planId;
         if (trialDoc?.planSnapshot) {
           storedPlanSnapshot = normalizePlanDef(trialDoc.planSnapshot);
@@ -314,10 +311,8 @@ export class SubscriptionService {
     const resolvedQuotas: PlanQuotas = isValid && livePlan
       ? {
           ...livePlan.quotas,
-          dailyBackupRestoreLimit: Math.min(
-            livePlan.quotas.dailyBackupRestoreLimit,
-            DEFAULT_DAILY_BACKUP_RESTORE_LIMIT
-          ),
+          // Unlimited backup/restore for valid subscriptions with Cloud Sync entitlement
+          dailyBackupRestoreLimit: livePlan.featurePermissions.cloudSync === 'full' ? -1 : livePlan.quotas.dailyBackupRestoreLimit,
         }
       : { ...RESTRICTED_ENTITLEMENTS.quotas };
 

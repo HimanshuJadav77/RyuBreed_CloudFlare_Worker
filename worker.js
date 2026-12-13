@@ -74,6 +74,28 @@ const RESTRICTED_ENTITLEMENTS = {
  * has not been initialized yet. Runtime authorization and pricing always read
  * dynamically from the resolved plan object rather than hardcoded tier checks.
  */
+/**
+ * Validates production environment configuration and fails closed with SECURITY_CONFIG_ERROR
+ * if required secrets are missing. This is called on every request for defense-in-depth.
+ */
+function validateProductionConfig(env) {
+    const isProduction = env.ENVIRONMENT === 'production';
+    if (!isProduction)
+        return;
+    // 1. RATE_LIMIT_KV binding required when REQUIRE_RATE_LIMIT_KV === 'true'
+    const requireRateLimitKv = String(env.REQUIRE_RATE_LIMIT_KV || '').toLowerCase() === 'true';
+    if (requireRateLimitKv && !env.RATE_LIMIT_KV) {
+        throw new Error('SECURITY_CONFIG_ERROR: RATE_LIMIT_KV binding is required in production when REQUIRE_RATE_LIMIT_KV=true. Configure a KV namespace for rate limiting.');
+    }
+    // 2. OTP_HMAC_SECRET required for OTP security
+    if (!env.OTP_HMAC_SECRET || env.OTP_HMAC_SECRET.trim().length === 0) {
+        throw new Error('SECURITY_CONFIG_ERROR: OTP_HMAC_SECRET is required in production. Set a strong HMAC secret for OTP token signing.');
+    }
+    // 3. LICENSE_SIGNING_PRIVATE_KEY required for license signing
+    if (!env.LICENSE_SIGNING_PRIVATE_KEY || env.LICENSE_SIGNING_PRIVATE_KEY.trim().length === 0) {
+        throw new Error('SECURITY_CONFIG_ERROR: LICENSE_SIGNING_PRIVATE_KEY is required in production. Set LICENSE_SIGNING_PRIVATE_KEY (Ed25519 PKCS#8) in environment secrets.');
+    }
+}
 const SUBSCRIPTION_PLANS = [
     {
         id: 'core99',
@@ -438,13 +460,25 @@ const DEFAULT_LIMITS = {
 };
 let memoryStore = new Map();
 const MEMORY_STORE_MAX_SIZE = 10000;
+function isProduction(env) {
+    const envValue = String(env.ENVIRONMENT || '');
+    const isProd = envValue === 'production' ||
+        (env.FIREBASE_PROJECT_ID && env.FIREBASE_PROJECT_ID !== 'test-project-id' && envValue !== 'test' && envValue !== 'development');
+    return Boolean(isProd);
+}
 /**
  * Creates a rate limiter middleware for Cloudflare Worker.
- * Uses KV namespace if available (via env.RATE_LIMIT_KV), otherwise in-memory.
+ * Uses KV namespace (via env.RATE_LIMIT_KV). In production, KV is REQUIRED.
+ * In development/test, falls back to in-memory store if KV not configured.
  */
 function createRateLimiter(env, category = 'public') {
     const config = DEFAULT_LIMITS[category];
-    const kv = env.RATE_LIMIT_KV; // Optional KV namespace binding
+    const kv = env.RATE_LIMIT_KV;
+    const prod = isProduction(env);
+    const requireKv = prod && String(env.REQUIRE_RATE_LIMIT_KV || '').toLowerCase() === 'true';
+    if (requireKv && !kv) {
+        throw new Error('SECURITY_CONFIG_ERROR: RATE_LIMIT_KV binding is required in production. Configure a KV namespace for rate limiting.');
+    }
     return async function rateLimit(request, getKey) {
         const key = config.keyPrefix + getKey(request);
         const now = Date.now();
@@ -458,7 +492,9 @@ function createRateLimiter(env, category = 'public') {
                 }
             }
             catch (e) {
-                console.warn('Rate limiter KV read failed, falling back to memory:', e);
+                console.warn('Rate limiter KV read failed:', e);
+                if (requireKv)
+                    throw e;
             }
         }
         else {
@@ -489,6 +525,8 @@ function createRateLimiter(env, category = 'public') {
             }
             catch (e) {
                 console.warn('Rate limiter KV write failed:', e);
+                if (requireKv)
+                    throw e;
             }
         }
         else {
@@ -552,6 +590,9 @@ const rateLimitKeys = {
         }
         return rateLimitKeys.byIp(request);
     },
+    byVerifiedUid: (uid) => {
+        return `uid:${uid}`;
+    },
     byInstituteId: (request, instituteId) => {
         if (instituteId) {
             return `inst:${instituteId}`;
@@ -561,7 +602,6 @@ const rateLimitKeys = {
 };
 
 // === src/firebase/oauth.ts ===
-const CACHE_MAX_SIZE = 100;
 const accessTokenCache = new Map();
 const privateKeyCache = new Map();
 const DEFAULT_GOOGLE_SCOPES = [
@@ -580,10 +620,6 @@ function stringToBase64Url(str) {
     return base64UrlEncode(new TextEncoder().encode(str));
 }
 function pemToBinary(pem) {
-    // Reject PKCS#1 (-----BEGIN RSA PRIVATE KEY-----) - only PKCS#8 supported
-    if (pem.includes('BEGIN RSA PRIVATE KEY')) {
-        throw new AppError('PKCS#1 private keys are not supported. Please convert to PKCS#8 format using: openssl pkcs8 -topk8 -inform PEM -outform PEM -nocrypt -in key.pem -out key_pkcs8.pem', 500, 'INVALID_CREDENTIALS');
-    }
     const cleanPem = pem
         .replace(/-----BEGIN PRIVATE KEY-----/g, '')
         .replace(/-----END PRIVATE KEY-----/g, '')
@@ -606,11 +642,6 @@ async function getPrivateKey(pem) {
             name: 'RSASSA-PKCS1-v1_5',
             hash: 'SHA-256',
         }, false, ['sign']);
-        // Enforce 100-entry cap: evict oldest on insert
-        if (privateKeyCache.size >= CACHE_MAX_SIZE) {
-            const firstKey = privateKeyCache.keys().next().value;
-            privateKeyCache.delete(firstKey);
-        }
         privateKeyCache.set(pem, key);
         return key;
     }
@@ -659,11 +690,6 @@ async function getGoogleOAuthToken(env, scopes = DEFAULT_GOOGLE_SCOPES) {
         throw new AppError('Failed to obtain Google OAuth access token', 500, 'OAUTH_FAILED');
     }
     const tokenData = (await tokenRes.json());
-    // Enforce 100-entry cap: evict oldest on insert
-    if (accessTokenCache.size >= CACHE_MAX_SIZE) {
-        const firstKey = accessTokenCache.keys().next().value;
-        accessTokenCache.delete(firstKey);
-    }
     accessTokenCache.set(cacheKey, {
         token: tokenData.access_token,
         expiresAt: now + (tokenData.expires_in - 120) * 1000,
@@ -704,29 +730,18 @@ async function sendFcmNotificationDetailed(env, payload) {
     try {
         const accessToken = await getGoogleOAuthToken(env);
         const url = `https://fcm.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/messages:send`;
-        const bodyStr = JSON.stringify(buildFcmMessage(payload));
-        let res = await fetch(url, {
+        const res = await fetch(url, {
             method: 'POST',
             headers: {
                 Authorization: `Bearer ${accessToken}`,
                 'Content-Type': 'application/json',
             },
-            body: bodyStr,
+            body: JSON.stringify(buildFcmMessage(payload)),
         });
-        if (!res.ok && (res.status === 429 || res.status >= 500)) {
-            res = await fetch(url, {
-                method: 'POST',
-                headers: {
-                    Authorization: `Bearer ${accessToken}`,
-                    'Content-Type': 'application/json',
-                },
-                body: bodyStr,
-            });
-        }
         if (!res.ok) {
             const err = await res.text();
             console.warn(`FCM send warning (${res.status}):`, err);
-            return { token: payload.token, success: false, error: `FCM_${res.status}: ${err.slice(0, 140)}` };
+            return { token: payload.token, success: false, error: `FCM_${res.status}` };
         }
         return { token: payload.token, success: true };
     }
@@ -945,26 +960,57 @@ class FirestoreClient {
             limit,
         };
         if (filters && filters.length > 0) {
-            if (filters.length === 1) {
-                structuredQuery.where = {
-                    fieldFilter: {
-                        field: { fieldPath: filters[0].field },
-                        op: filters[0].op,
-                        value: toFirestoreValue(filters[0].value),
-                    },
-                };
+            const validFilters = filters.filter((f) => {
+                const supportedOps = ['EQUAL', 'GREATER_THAN', 'LESS_THAN_OR_EQUAL', 'IN', 'NOT_IN', 'ARRAY_CONTAINS', 'ARRAY_CONTAINS_ANY'];
+                return supportedOps.includes(f.op);
+            });
+            if (validFilters.length === 1) {
+                const f = validFilters[0];
+                if (f.op === 'IN' || f.op === 'NOT_IN' || f.op === 'ARRAY_CONTAINS' || f.op === 'ARRAY_CONTAINS_ANY') {
+                    // For IN/NOT_IN/ARRAY_CONTAINS/ARRAY_CONTAINS_ANY, value must be an array
+                    const arrValue = Array.isArray(f.value) ? f.value : [f.value];
+                    structuredQuery.where = {
+                        fieldFilter: {
+                            field: { fieldPath: f.field },
+                            op: f.op,
+                            value: toFirestoreValue(arrValue),
+                        },
+                    };
+                }
+                else {
+                    structuredQuery.where = {
+                        fieldFilter: {
+                            field: { fieldPath: f.field },
+                            op: f.op,
+                            value: toFirestoreValue(f.value),
+                        },
+                    };
+                }
             }
             else {
-                structuredQuery.where = {
-                    compositeFilter: {
-                        op: 'AND',
-                        filters: filters.map((f) => ({
+                const mappedFilters = validFilters.map((f) => {
+                    if (f.op === 'IN' || f.op === 'NOT_IN' || f.op === 'ARRAY_CONTAINS' || f.op === 'ARRAY_CONTAINS_ANY') {
+                        const arrValue = Array.isArray(f.value) ? f.value : [f.value];
+                        return {
                             fieldFilter: {
                                 field: { fieldPath: f.field },
                                 op: f.op,
-                                value: toFirestoreValue(f.value),
+                                value: toFirestoreValue(arrValue),
                             },
-                        })),
+                        };
+                    }
+                    return {
+                        fieldFilter: {
+                            field: { fieldPath: f.field },
+                            op: f.op,
+                            value: toFirestoreValue(f.value),
+                        },
+                    };
+                });
+                structuredQuery.where = {
+                    compositeFilter: {
+                        op: 'AND',
+                        filters: mappedFilters,
                     },
                 };
             }
@@ -985,6 +1031,24 @@ class FirestoreClient {
             }
         }
         return results;
+    }
+    /**
+     * Safe OR filter support: executes multiple queries and merges results (Firestore doesn't support OR natively across fields).
+     * Use for simple cases where you need fieldA IN [...] OR fieldB IN [...].
+     * Results are deduplicated by document ID.
+     */
+    async runOrQuery(collectionId, orFilters, limit = 100) {
+        const allResults = new Map();
+        for (const filter of orFilters) {
+            const results = await this.runQuery(collectionId, [filter], limit);
+            for (const doc of results) {
+                const id = (doc._id || doc.id);
+                if (id && !allResults.has(id)) {
+                    allResults.set(id, doc);
+                }
+            }
+        }
+        return Array.from(allResults.values()).slice(0, limit);
     }
     async commitBatchWrites(writes) {
         const url = `https://firestore.googleapis.com/v1/projects/${this.env.FIREBASE_PROJECT_ID}/databases/(default)/documents:commit`;
@@ -1102,9 +1166,11 @@ async function getCryptoKey(jwk) {
  * STRICTLY FAILS CLOSED on API/network error to guarantee security.
  */
 async function checkUserRevocation(env, uid, authTime) {
-    // Explicitly allow skipping revocation checks only in test mode or with test project credentials
-    const isTestBypass = (env.ENVIRONMENT === 'test' || env.FIREBASE_PROJECT_ID === 'test-project-id') &&
-        (env.SKIP_REVOCATION_CHECK === true || env.SKIP_REVOCATION_CHECK === 'true');
+    // Explicitly allow skipping revocation checks ONLY when BOTH conditions are met:
+    // 1. SKIP_REVOCATION_CHECK === 'true' (explicit string, not boolean true)
+    // 2. FIREBASE_PROJECT_ID === 'test-project-id' (explicit test project)
+    const isTestBypass = env.SKIP_REVOCATION_CHECK === 'true' &&
+        env.FIREBASE_PROJECT_ID === 'test-project-id';
     if (isTestBypass) {
         return;
     }
@@ -1653,9 +1719,25 @@ class OtpService {
         this.emailService = emailService || new EmailService(env);
     }
     getHmacSecret() {
-        return (this.env.OTP_HMAC_SECRET ||
-            this.env.LICENSE_SIGNING_SECRET ||
-            'ryubreed-otp-hmac-fallback-secret');
+        const secret = this.env.OTP_HMAC_SECRET?.trim();
+        if (secret && secret.length > 0) {
+            return secret;
+        }
+        // Fallback chain ONLY allowed in test/development environments
+        const isTestOrDevEnv = !this.env ||
+            this.env.ENVIRONMENT === 'test' ||
+            this.env.ENVIRONMENT === 'development' ||
+            this.env.FIREBASE_PROJECT_ID === 'test-project-id';
+        if (isTestOrDevEnv) {
+            return (this.env.LICENSE_SIGNING_SECRET?.trim() ||
+                'ryubreed-otp-hmac-fallback-secret');
+        }
+        // Production: require OTP_HMAC_SECRET with sufficient entropy
+        const prodSecret = this.env.OTP_HMAC_SECRET?.trim();
+        if (!prodSecret || prodSecret.length < 32) {
+            throw new Error('SECURITY_CONFIG_ERROR: OTP_HMAC_SECRET (min 32 chars) is required in production. Set OTP_HMAC_SECRET in environment secrets.');
+        }
+        return prodSecret;
     }
     async sendOtp(params) {
         if (!params.email || !EMAIL_REGEX.test(params.email.trim())) {
@@ -1792,9 +1874,9 @@ class OtpService {
         if (purpose === 'email_verification' && targetUid) {
             await this.firestore
                 .setDocument(`institutes/${targetUid}`, {
-                    emailOtpVerifiedAt: nowIso,
-                    updatedAt: nowIso,
-                })
+                emailOtpVerifiedAt: nowIso,
+                updatedAt: nowIso,
+            })
                 .catch(() => null);
             await this.markFirebaseEmailVerified(targetUid, this.env);
         }
@@ -1979,6 +2061,7 @@ function normalizePlanDef(raw, index = 0) {
         maxStaff: normalizeQuotaNum(rawQuotas.maxStaff ?? raw.maxStaff, defaults.quotas.maxStaff),
         dailyBackupRestoreLimit: normalizeQuotaNum(rawQuotas.dailyBackupRestoreLimit ?? raw.dailyBackupRestoreLimit, defaults.quotas.dailyBackupRestoreLimit),
     };
+    // -1 means Unlimited; do NOT coerce to default. normalizeQuotaNum already returns -1 for n < 0.
     const rawScreenPerms = (raw.screenPermissions && typeof raw.screenPermissions === 'object'
         ? raw.screenPermissions
         : {});
@@ -2177,8 +2260,8 @@ function sanitizePlanPayload(input, existing, defaultOrder = 1) {
     }
     if (rawQuotas.dailyBackupRestoreLimit !== undefined) {
         const b = Number(rawQuotas.dailyBackupRestoreLimit);
-        if (!Number.isFinite(b) || (b !== -1 && (b < 0 || b > 1000))) {
-            throw new AppError('dailyBackupRestoreLimit must be -1 (unlimited) or between 0 and 1000', 400, 'INVALID_QUOTA');
+        if (!Number.isFinite(b) || b < 0 || b > 100) {
+            throw new AppError('dailyBackupRestoreLimit must be between 0 and 100', 400, 'INVALID_QUOTA');
         }
     }
     const now = nowIso();
@@ -2771,8 +2854,8 @@ function quotaForFeature(featureId, quotas) {
     }
     if (featureId === 'cloudSync') {
         return {
-            limit: -1,
-            unlimited: true,
+            limit: quotas.dailyBackupRestoreLimit,
+            unlimited: false,
         };
     }
     return undefined;
@@ -2995,6 +3078,24 @@ async function updateAppConfig(firestore, patch, adminUid) {
 }
 
 // === src/subscription/announcements.ts ===
+const AnnouncementTargetType = {
+    all: 'all',
+    selected: 'selected',
+    plan: 'plan',
+    trial: 'trial',
+    active: 'active',
+    expired_or_revoked: 'expired_or_revoked',
+    expiring_soon: 'expiring_soon',
+};
+const AnnouncementTargetTypeValues = [
+    'all',
+    'selected',
+    'plan',
+    'trial',
+    'active',
+    'expired_or_revoked',
+    'expiring_soon',
+];
 const VALID_TYPES = new Set(['announcement', 'maintenance', 'subscription_reminder']);
 const VALID_PRIORITIES = new Set(['low', 'normal', 'high']);
 const VALID_STATUSES = new Set(['draft', 'scheduled', 'published', 'expired', 'cancelled']);
@@ -3163,7 +3264,7 @@ async function resolveMatchedInstitutes(firestore, targetType, targetInstituteId
             const sub = await resolveSubscriptionForInstitute(firestore, instituteId, inst);
             const ctx = resolveInstituteTargetContext({ ...inst, instituteId }, sub);
             if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx, expiringWithinDays, nowMs)) {
-                matched.push({ ...ctx, name: String(inst.name || instituteId), instDoc: inst });
+                matched.push({ ...ctx, name: String(inst.name || instituteId) });
             }
         }
         return matched;
@@ -3193,7 +3294,7 @@ async function resolveMatchedInstitutes(firestore, targetType, targetInstituteId
         const sub = (activeSubId ? subById.get(activeSubId) : null) || subByInst.get(iid) || null;
         const ctx = resolveInstituteTargetContext(inst, sub);
         if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx, expiringWithinDays, nowMs)) {
-            matched.push({ ...ctx, name: String(inst.name || iid), instDoc: inst });
+            matched.push({ ...ctx, name: String(inst.name || iid) });
         }
     }
     return matched;
@@ -3290,62 +3391,163 @@ function collectTokens(source, tokens) {
         }
     }
 }
-async function resolveInstituteFcmTokens(firestore, ctx, { bulkMode = false } = {}) {
+async function resolveInstituteFcmTokens(firestore, ctx) {
     const tokens = new Set();
-    // 1. Authoritative latest device token is in settings/fcm (written by Flutter)
-    const settingsFcm = await firestore
-        .getDocument(`institutes/${ctx.instituteId}/settings/fcm`)
+    // 1. Try denormalized institute_fcm_tokens lookup first (fast path)
+    const denormalizedTokens = await firestore
+        .getDocument(`institutes/${ctx.instituteId}/fcm_tokens`)
         .catch(() => null);
-    collectTokens(settingsFcm, tokens);
-
-    // 2. Fallback to already-loaded root institute doc ONLY if settings/fcm is empty
-    if (tokens.size === 0 && ctx.instDoc) {
-        collectTokens(ctx.instDoc, tokens);
-    }
-
-    // 3. For targeted sends (<= 5 recipients), also check users/{ownerUid} and settings/notifications
-    if (!bulkMode) {
-        const ownerUid = ctx.ownerUid ||
-            (ctx.instDoc && typeof ctx.instDoc.ownerUid === 'string' ? ctx.instDoc.ownerUid : null);
+    if (denormalizedTokens?.tokens?.length) {
+        for (const token of denormalizedTokens.tokens) {
+            if (typeof token === 'string' && token.trim())
+                tokens.add(token.trim());
+        }
+        // If we have tokens from denormalized store, also fetch owner user tokens as supplement
+        const ownerUid = ctx.ownerUid;
         if (ownerUid) {
-            const userDoc = await firestore.getDocument(`users/${ownerUid}`).catch(() => null);
+            const userDoc = await firestore
+                .getDocument(`users/${ownerUid}`)
+                .catch(() => null);
             collectTokens(userDoc, tokens);
         }
-        if (tokens.size === 0) {
-            const settingsNotifications = await firestore
-                .getDocument(`institutes/${ctx.instituteId}/settings/notifications`)
-                .catch(() => null);
-            collectTokens(settingsNotifications, tokens);
-        }
+        return Array.from(tokens);
+    }
+    // 2. Fallback to legacy paths (settings/fcm, settings/notifications, institute doc, user doc)
+    const [settingsFcm, settingsNotifications, instDoc] = await Promise.all([
+        firestore
+            .getDocument(`institutes/${ctx.instituteId}/settings/fcm`)
+            .catch(() => null),
+        firestore
+            .getDocument(`institutes/${ctx.instituteId}/settings/notifications`)
+            .catch(() => null),
+        firestore
+            .getDocument(`institutes/${ctx.instituteId}`)
+            .catch(() => null),
+    ]);
+    collectTokens(settingsFcm, tokens);
+    collectTokens(settingsNotifications, tokens);
+    collectTokens(instDoc, tokens);
+    const ownerUid = ctx.ownerUid ||
+        (instDoc && typeof instDoc.ownerUid === 'string' ? instDoc.ownerUid : null);
+    if (ownerUid) {
+        const userDoc = await firestore
+            .getDocument(`users/${ownerUid}`)
+            .catch(() => null);
+        collectTokens(userDoc, tokens);
     }
     return Array.from(tokens);
 }
+/**
+ * Paginated/resumable recipient resolution for large audiences.
+ * Returns a cursor for resuming and hasMore flag for continuation.
+ */
+async function resolveMatchedInstitutesPaginated(firestore, targetType, targetInstituteIds, targetPlanIds, expiringWithinDays, options = {}) {
+    const { cursor, limit = 500 } = options;
+    const nowMs = Date.now();
+    // For 'selected' target type, we can paginate through the provided institute IDs
+    if (targetType === 'selected') {
+        const startIndex = cursor ? parseInt(cursor, 10) : 0;
+        const endIndex = Math.min(startIndex + limit, targetInstituteIds.length);
+        const matched = [];
+        for (let i = startIndex; i < endIndex; i++) {
+            const instituteId = String(targetInstituteIds[i] || '').trim();
+            if (!instituteId)
+                continue;
+            const inst = await firestore
+                .getDocument(`institutes/${instituteId}`)
+                .catch(() => null);
+            if (!inst)
+                continue;
+            const sub = await resolveSubscriptionForInstitute(firestore, instituteId, inst);
+            const ctx = resolveInstituteTargetContext({ ...inst, instituteId }, sub);
+            if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx, expiringWithinDays, nowMs)) {
+                matched.push({ ...ctx, name: String(inst.name || instituteId) });
+            }
+        }
+        return {
+            items: matched,
+            nextCursor: endIndex < targetInstituteIds.length ? String(endIndex) : undefined,
+            hasMore: endIndex < targetInstituteIds.length,
+        };
+    }
+    // For other target types, query all institutes and filter
+    const institutes = await firestore.runQuery('institutes', [], 5000).catch(() => []);
+    const subscriptions = await firestore.runQuery('subscriptions', [], 5000).catch(() => []);
+    const subById = new Map();
+    const subByInst = new Map();
+    for (const s of subscriptions) {
+        const sid = String(s.id || s._id || '');
+        if (sid)
+            subById.set(sid, s);
+        const iid = String(s.instituteId || '');
+        if (iid && !subByInst.has(iid))
+            subByInst.set(iid, s);
+    }
+    const startIndex = cursor ? parseInt(cursor, 10) : 0;
+    const endIndex = Math.min(startIndex + limit, institutes.length);
+    const matched = [];
+    for (let i = startIndex; i < endIndex; i++) {
+        const inst = institutes[i];
+        const iid = String(inst.instituteId || inst._id || inst.id || '').trim();
+        if (!iid)
+            continue;
+        const activeSubId = inst.activeSubscriptionId ? String(inst.activeSubscriptionId) : '';
+        const sub = (activeSubId ? subById.get(activeSubId) : null) || subByInst.get(iid) || null;
+        const ctx = resolveInstituteTargetContext(inst, sub);
+        if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx, expiringWithinDays, nowMs)) {
+            matched.push({ ...ctx, name: String(inst.name || iid) });
+        }
+    }
+    return {
+        items: matched,
+        nextCursor: endIndex < institutes.length ? String(endIndex) : undefined,
+        hasMore: endIndex < institutes.length,
+    };
+}
+const PROCESSING_LOCK_TTL_MS = 5 * 60 * 1000; // 5 minutes
+async function acquireProcessingLock(firestore, announcementId) {
+    const lockKey = `announcement_push_lock/${announcementId}`;
+    const now = Date.now();
+    const lockDoc = await firestore.getDocument(lockKey).catch(() => null);
+    if (lockDoc) {
+        const expiresAt = Date.parse(lockDoc.expiresAt);
+        if (Number.isFinite(expiresAt) && expiresAt > now) {
+            // Lock is still valid, another process is handling this
+            return false;
+        }
+        // Lock expired, we can take it
+    }
+    const newLock = {
+        lockKey,
+        acquiredAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + PROCESSING_LOCK_TTL_MS).toISOString(),
+    };
+    await firestore.setDocument(lockKey, newLock).catch(() => false);
+    return true;
+}
+async function releaseProcessingLock(firestore, announcementId) {
+    const lockKey = `announcement_push_lock/${announcementId}`;
+    await firestore.setDocument(lockKey, { lockKey, acquiredAt: '', expiresAt: '' }).catch(() => undefined);
+}
 async function dispatchAnnouncementPush(env, firestore, announcement, deps = {}) {
+    // Idempotency: acquire processing lock to prevent duplicate concurrent processing
+    const lockAcquired = await acquireProcessingLock(firestore, announcement.id);
+    if (!lockAcquired) {
+        // Another process is already handling this announcement
+        return { ...announcement, pushStatus: 'pending' };
+    }
     const startedAt = nowIso();
     await firestore
         .setDocument(`system_announcements/${announcement.id}`, {
-            pushStatus: 'sending',
-            lastPushAttemptAt: startedAt,
-            updatedAt: announcement.updatedAt || startedAt,
-        })
+        pushStatus: 'sending',
+        lastPushAttemptAt: startedAt,
+        updatedAt: announcement.updatedAt || startedAt,
+    })
         .catch(() => undefined);
     const matched = await resolveMatchedInstitutes(firestore, announcement.targetType, announcement.targetInstituteIds, announcement.targetPlanIds, announcement.expiringWithinDays);
     const recipientBatch = matched.slice(0, MAX_PUSH_RECIPIENTS);
-    const bulkMode = recipientBatch.length > 5;
-    const tokenGroups = await Promise.all(
-        recipientBatch.map(async (ctx) => {
-            const list = await resolveInstituteFcmTokens(firestore, ctx, { bulkMode });
-            return { instituteId: ctx.instituteId, list };
-        })
-    );
-    const tokenToInstitutes = new Map();
-    for (const g of tokenGroups) {
-        for (const t of g.list) {
-            if (!tokenToInstitutes.has(t)) tokenToInstitutes.set(t, new Set());
-            tokenToInstitutes.get(t).add(g.instituteId);
-        }
-    }
-    const tokens = Array.from(tokenToInstitutes.keys());
+    const tokenGroups = await Promise.all(recipientBatch.map(async (ctx) => resolveInstituteFcmTokens(firestore, ctx)));
+    const tokens = Array.from(new Set(tokenGroups.flat()));
     let result;
     if (matched.length === 0) {
         result = {
@@ -3387,39 +3589,20 @@ async function dispatchAnnouncementPush(env, firestore, announcement, deps = {})
                 endsAt: announcement.endsAt || '',
             },
         };
+        // Always use concurrent sendFcmNotifications (bounded concurrency) for production
+        // deps.send is only for testing and should also be concurrent in practice
         let sent = 0;
         let failed = 0;
-        let firstError = null;
         if (deps.send) {
-            for (const token of tokens) {
-                const ok = await deps.send(env, { ...payload, token }).catch(() => false);
-                if (ok)
-                    sent++;
-                else
-                    failed++;
-            }
+            // For testing: use provided send function but run concurrently
+            const results = await Promise.allSettled(tokens.map((token) => deps.send(env, { ...payload, token })));
+            sent = results.filter((r) => r.status === 'fulfilled' && r.value === true).length;
+            failed = tokens.length - sent;
         }
         else {
             const batch = await sendFcmNotifications(env, tokens, payload);
             sent = batch.sent;
             failed = batch.failed;
-            firstError = batch.results?.find((r) => !r.success && r.error)?.error || null;
-            // Prune unregistered/404 tokens so future broadcasts don't hit dead devices
-            const deadResults = (batch.results || []).filter(
-                (r) => !r.success && typeof r.error === 'string' && r.error.startsWith('FCM_404')
-            );
-            for (const dead of deadResults.slice(0, 5)) {
-                const instIds = tokenToInstitutes.get(dead.token);
-                if (!instIds) continue;
-                for (const iid of instIds) {
-                    await firestore
-                        .setDocument(`institutes/${iid}/settings/fcm`, {
-                            fcmToken: null,
-                            updatedAt: nowIso(),
-                        })
-                        .catch(() => undefined);
-                }
-            }
         }
         result = {
             pushStatus: sent > 0 ? (failed > 0 ? 'partial' : 'sent') : 'failed',
@@ -3429,29 +3612,31 @@ async function dispatchAnnouncementPush(env, firestore, announcement, deps = {})
             pushDelivered: sent,
             pushFailed: failed,
             lastPushError: failed > 0
-                ? `${failed} of ${tokens.length} device push deliveries failed.${firstError ? ` (${firstError})` : ''}`
+                ? `${failed} of ${tokens.length} device push deliveries failed.`
                 : null,
         };
     }
     await firestore
         .setDocument(`system_announcements/${announcement.id}`, {
-            ...result,
-            updatedAt: announcement.updatedAt || startedAt,
-        })
+        ...result,
+        updatedAt: announcement.updatedAt || startedAt,
+    })
         .catch(() => undefined);
     await firestore
         .setDocument(`subscription_audit_logs/log_${Date.now()}_annpush`, {
-            action: result.pushStatus === 'sent' || result.pushStatus === 'partial'
-                ? 'ANNOUNCEMENT_PUSH_SENT'
-                : 'ANNOUNCEMENT_PUSH_FAILED',
-            targetId: announcement.id,
-            performedBy: announcement.createdBy || 'system',
-            oldValue: announcement.pushStatus,
-            newValue: result.pushStatus,
-            reason: `${announcement.title} (${result.pushDelivered}/${result.pushDeviceCount} devices)`,
-            timestamp: nowIso(),
-        })
+        action: result.pushStatus === 'sent' || result.pushStatus === 'partial'
+            ? 'ANNOUNCEMENT_PUSH_SENT'
+            : 'ANNOUNCEMENT_PUSH_FAILED',
+        targetId: announcement.id,
+        performedBy: announcement.createdBy || 'system',
+        oldValue: announcement.pushStatus,
+        newValue: result.pushStatus,
+        reason: `${announcement.title} (${result.pushDelivered}/${result.pushDeviceCount} devices)`,
+        timestamp: nowIso(),
+    })
         .catch(() => undefined);
+    // Release processing lock
+    await releaseProcessingLock(firestore, announcement.id);
     return { ...announcement, ...result };
 }
 function isDue(startsAt, nowMs = Date.now()) {
@@ -3632,6 +3817,7 @@ async function saveAnnouncement(firestore, input, adminUid, env, deps = {}) {
 /**
  * Cron-safe processor for scheduled announcements. Publishes announcements
  * whose start window has opened and sends any pending FCM push delivery once.
+ * Idempotent: uses pushStatus and processing locks to avoid duplicate work.
  */
 async function processDueAnnouncements(env, firestore, deps = {}) {
     const announcements = await listAnnouncements(firestore, 1000);
@@ -3645,19 +3831,22 @@ async function processDueAnnouncements(env, firestore, deps = {}) {
         processed++;
         if (ann.status === 'draft' || ann.status === 'cancelled' || ann.status === 'expired')
             continue;
+        // Handle expiration
         if (ann.endsAt && Number.isFinite(Date.parse(ann.endsAt)) && Date.parse(ann.endsAt) <= nowMs) {
             await firestore
                 .setDocument(`system_announcements/${ann.id}`, {
-                    status: 'expired',
-                    updatedAt: nowIso(),
-                })
+                status: 'expired',
+                updatedAt: nowIso(),
+            })
                 .catch(() => undefined);
             expired++;
             continue;
         }
+        // Not yet due
         if (!isDue(ann.startsAt, nowMs))
             continue;
         let current = ann;
+        // Publish scheduled announcements whose window has opened
         if (current.status === 'scheduled') {
             current = {
                 ...current,
@@ -3667,19 +3856,25 @@ async function processDueAnnouncements(env, firestore, deps = {}) {
             };
             await firestore
                 .setDocument(`system_announcements/${current.id}`, {
-                    status: 'published',
-                    publishedAt: current.publishedAt,
-                    updatedAt: current.updatedAt,
-                })
+                status: 'published',
+                publishedAt: current.publishedAt,
+                updatedAt: current.updatedAt,
+            })
                 .catch(() => undefined);
             published++;
         }
+        // Idempotent push processing:
+        // Only process if push is requested, announcement is active/publishable,
+        // and pushStatus indicates work is needed (pending/sending).
+        // The dispatchAnnouncementPush function uses a processing lock to prevent
+        // concurrent duplicate execution.
         const shouldPush = current.isActive &&
             includesPush(current.deliveryChannel) &&
             (current.pushStatus === 'pending' || current.pushStatus === 'sending');
         if (shouldPush) {
             try {
                 const result = await dispatchAnnouncementPush(env, firestore, current, deps);
+                // Count as pushed if sent or partial (some delivered)
                 if (result.pushStatus === 'sent' || result.pushStatus === 'partial')
                     pushed++;
                 else
@@ -3779,6 +3974,8 @@ function decodePemOrBase64(raw) {
     return fromBase64Url(cleaned.replace(/\+/g, '-').replace(/\//g, '_'));
 }
 function resolveSigningSeedSource(env) {
+    // Only used in test/dev environments where LICENSE_SIGNING_PRIVATE_KEY is not configured.
+    // In production, LICENSE_SIGNING_PRIVATE_KEY is REQUIRED and this function is never called.
     const secret = env?.LICENSE_SIGNING_SECRET?.trim() ||
         env?.ADMIN_API_KEY?.trim() ||
         env?.FIREBASE_PRIVATE_KEY?.slice(0, 64)?.trim();
@@ -3790,6 +3987,7 @@ function resolveSigningSeedSource(env) {
 async function resolveEd25519SigningKey(env) {
     const configuredKeyId = env?.LICENSE_SIGNING_KEY_ID?.trim() || 'ed25519-v1';
     const configuredPriv = env?.LICENSE_SIGNING_PRIVATE_KEY?.trim();
+    const isProduction = env?.ENVIRONMENT === 'production';
     if (configuredPriv) {
         const rawBytes = decodePemOrBase64(configuredPriv);
         const pkcs8Bytes = rawBytes.length === 32
@@ -3800,7 +3998,8 @@ async function resolveEd25519SigningKey(env) {
                 return buf;
             })()
             : rawBytes;
-        const privateKey = await crypto.subtle.importKey('pkcs8', pkcs8Bytes, 'Ed25519', false, ['sign']);
+        const privateKey = await crypto.subtle.importKey('pkcs8', pkcs8Bytes, 'Ed25519', false, // extractable: false for production keys
+        ['sign']);
         return { privateKey, keyId: configuredKeyId };
     }
     const isTestOrDevEnv = !env ||
@@ -3808,14 +4007,15 @@ async function resolveEd25519SigningKey(env) {
         env.ENVIRONMENT === 'development' ||
         env.FIREBASE_PROJECT_ID === 'test-project-id';
     if (!isTestOrDevEnv) {
-        throw new Error('SECURITY_CONFIG_ERROR: LICENSE_SIGNING_PRIVATE_KEY is required in production.');
+        throw new Error('SECURITY_CONFIG_ERROR: LICENSE_SIGNING_PRIVATE_KEY is required in production. Set LICENSE_SIGNING_PRIVATE_KEY (Ed25519 PKCS#8) in environment secrets.');
     }
     // Deterministic Ed25519 key derivation strictly for local/test environments
     const seedHash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(resolveSigningSeedSource(env)));
     const pkcs8 = new Uint8Array(48);
     pkcs8.set(ED25519_PKCS8_PREFIX, 0);
     pkcs8.set(new Uint8Array(seedHash), 16);
-    const privateKey = await crypto.subtle.importKey('pkcs8', pkcs8, 'Ed25519', true, ['sign']);
+    const privateKey = await crypto.subtle.importKey('pkcs8', pkcs8, 'Ed25519', true, // extractable: true ONLY for test/dev derived keys
+    ['sign']);
     // Derive corresponding 32-byte raw public key via JWK export (available on extractable keys)
     let publicKeyB64;
     try {
@@ -3885,7 +4085,18 @@ class SubscriptionService {
         this.env = env;
     }
     async getSubscriptionStatus(instituteId, appVersion) {
-        const institute = await this.firestore.getDocument(`institutes/${instituteId}`);
+        // Parallelize independent Firestore reads for performance
+        const [institute, trialDoc, activeSubDoc, currentLicenseDoc,] = await Promise.all([
+            this.firestore.getDocument(`institutes/${instituteId}`),
+            this.firestore.getDocument(`subscription_trials/${instituteId}`).catch(() => null),
+            (async () => {
+                const inst = await this.firestore.getDocument(`institutes/${instituteId}`).catch(() => null);
+                if (!inst?.activeSubscriptionId)
+                    return null;
+                return this.firestore.getDocument(`subscriptions/${inst.activeSubscriptionId}`).catch(() => null);
+            })(),
+            this.firestore.getDocument(`institutes/${instituteId}/license/current`).catch(() => null),
+        ]);
         if (!institute) {
             throw new NotFoundError(`Institute with ID ${instituteId} not found`);
         }
@@ -3901,30 +4112,22 @@ class SubscriptionService {
         let revokedAt = null;
         let cancelledAt = null;
         // Also inspect trial ledger / email claim if available to prevent repeat trial bypass
-        if (!trialUsed) {
-            const trialDoc = await this.firestore
-                .getDocument(`subscription_trials/${instituteId}`)
-                .catch(() => null);
-            if (trialDoc) {
-                trialUsed = true;
-            }
+        if (!trialUsed && trialDoc) {
+            trialUsed = true;
         }
         // Check active subscription record
-        if (institute.activeSubscriptionId) {
-            const sub = await this.firestore.getDocument(`subscriptions/${institute.activeSubscriptionId}`).catch(() => null);
-            if (sub) {
-                planId = sub.planId || planId;
-                status = sub.status || status;
-                startAt = sub.startAt || null;
-                endAt = sub.endAt || null;
-                licenseKey = sub.licenseKey || licenseKey;
-                revokedReason = typeof sub.revokedReason === 'string' ? sub.revokedReason : null;
-                cancellationReason = typeof sub.cancellationReason === 'string' ? sub.cancellationReason : null;
-                revokedAt = typeof sub.revokedAt === 'string' ? sub.revokedAt : null;
-                cancelledAt = typeof sub.cancelledAt === 'string' ? sub.cancelledAt : null;
-                if (sub.planSnapshot && typeof sub.planSnapshot === 'object') {
-                    storedPlanSnapshot = normalizePlanDef(sub.planSnapshot);
-                }
+        if (activeSubDoc) {
+            planId = activeSubDoc.planId || planId;
+            status = activeSubDoc.status || status;
+            startAt = activeSubDoc.startAt || null;
+            endAt = activeSubDoc.endAt || null;
+            licenseKey = activeSubDoc.licenseKey || licenseKey;
+            revokedReason = typeof activeSubDoc.revokedReason === 'string' ? activeSubDoc.revokedReason : null;
+            cancellationReason = typeof activeSubDoc.cancellationReason === 'string' ? activeSubDoc.cancellationReason : null;
+            revokedAt = typeof activeSubDoc.revokedAt === 'string' ? activeSubDoc.revokedAt : null;
+            cancelledAt = typeof activeSubDoc.cancelledAt === 'string' ? activeSubDoc.cancelledAt : null;
+            if (activeSubDoc.planSnapshot && typeof activeSubDoc.planSnapshot === 'object') {
+                storedPlanSnapshot = normalizePlanDef(activeSubDoc.planSnapshot);
             }
         }
         // Fallback: if activeSubscriptionId is missing or non-active (not revoked), check subscriptions collection
@@ -3950,26 +4153,20 @@ class SubscriptionService {
         }
         // Fallback: Check current license doc if sub doc did not supply valid dates/plan
         if (!endAt || !planId) {
-            const currentLicense = await this.firestore
-                .getDocument(`institutes/${instituteId}/license/current`)
-                .catch(() => null);
-            if (currentLicense) {
-                planId = currentLicense.planId || planId;
-                if (currentLicense.status && status !== 'revoked') {
-                    status = currentLicense.status;
+            if (currentLicenseDoc) {
+                planId = currentLicenseDoc.planId || planId;
+                if (currentLicenseDoc.status && status !== 'revoked') {
+                    status = currentLicenseDoc.status;
                 }
-                startAt = startAt || currentLicense.activatedAt || null;
-                endAt = endAt || currentLicense.validUntil || null;
-                licenseKey = licenseKey || currentLicense.licenseKey || null;
+                startAt = startAt || currentLicenseDoc.activatedAt || null;
+                endAt = endAt || currentLicenseDoc.validUntil || null;
+                licenseKey = licenseKey || currentLicenseDoc.licenseKey || null;
             }
         }
         if (!endAt && status === 'trial') {
             startAt = institute.trialStartedAt || null;
             endAt = institute.trialEndsAt || null;
             if (!planId) {
-                const trialDoc = await this.firestore
-                    .getDocument(`subscription_trials/${instituteId}`)
-                    .catch(() => null);
                 if (trialDoc?.planId)
                     planId = trialDoc.planId;
                 if (trialDoc?.planSnapshot) {
@@ -4026,16 +4223,15 @@ class SubscriptionService {
             remaining = 0;
         }
         const catalog = await resolvePlanCatalogDoc(this.firestore);
-        const catalogPlan = findPlanById(catalog.plans, planId, {
-            allowInactiveOrArchived: true,
-            fallbackFirst: false,
-        });
         // Preserve purchased plan terms/entitlements when an active subscription has a stored snapshot;
         // otherwise resolve dynamically from the current plan catalog (supporting legacy docs).
         const livePlan = (storedPlanSnapshot && storedPlanSnapshot.id.toLowerCase() === planId.toLowerCase()
             ? storedPlanSnapshot
             : null) ||
-            catalogPlan ||
+            findPlanById(catalog.plans, planId, {
+                allowInactiveOrArchived: true,
+                fallbackFirst: false,
+            }) ||
             storedPlanSnapshot;
         const nowDate = new Date();
         const y = nowDate.getUTCFullYear();
@@ -4047,7 +4243,8 @@ class SubscriptionService {
         const resolvedQuotas = isValid && livePlan
             ? {
                 ...livePlan.quotas,
-                dailyBackupRestoreLimit: -1,
+                // Unlimited backup/restore for valid subscriptions with Cloud Sync entitlement
+                dailyBackupRestoreLimit: livePlan.featurePermissions.cloudSync === 'full' ? -1 : livePlan.quotas.dailyBackupRestoreLimit,
             }
             : { ...RESTRICTED_ENTITLEMENTS.quotas };
         const baseScreens = isValid && livePlan
@@ -4066,13 +4263,16 @@ class SubscriptionService {
             appVersion: appVersion || null,
             isSubscriptionValid: isValid,
         });
-        // Read-only daily backup/restore summary (unlimited for active Cloud Sync plans)
-        const hasCloudSync = isValid && resolvedFeatures.cloudSync === 'full';
+        // Read-only daily backup/restore quota summary (NEVER increments or consumes a slot!)
+        const backupLimit = isValid && resolvedFeatures.cloudSync === 'full' ? resolvedQuotas.dailyBackupRestoreLimit : 0;
+        const backupUsed = institute.backupOpsDate === verifiedCalendarDay
+            ? Math.max(0, Number(institute.backupOpsCount || 0))
+            : 0;
         const dailyBackupOps = {
             dateKey: verifiedCalendarDay,
-            used: 0,
-            limit: hasCloudSync ? -1 : 0,
-            remaining: hasCloudSync ? 999999 : 0,
+            used: backupUsed,
+            limit: backupLimit,
+            remaining: Math.max(0, backupLimit - backupUsed),
             resetAt: nextVerificationAt,
         };
         const effectivePlanId = isValid && livePlan ? livePlan.id : (livePlan?.id || '');
@@ -4579,18 +4779,28 @@ class BackupQuotaService {
         const subService = new SubscriptionService(this.firestore, this.env);
         const status = await subService.getSubscriptionStatus(instituteId);
         const { dateKey, resetAt } = getUtcDateKeyAndReset();
-        const canOperate = Boolean(status.isValid && status.featurePermissions.cloudSync === 'full');
+        const planLimit = status.quotas?.dailyBackupRestoreLimit ?? this.resolveConfiguredDefaultLimit();
+        const isUnlimited = planLimit < 0 || planLimit >= 999999;
+        const limit = status.isValid && status.featurePermissions.cloudSync === 'full'
+            ? (isUnlimited ? 999999 : Math.max(0, planLimit))
+            : 0;
+        const instDoc = await this.firestore.getDocument(`institutes/${instituteId}`);
+        const rawUsed = instDoc && instDoc.backupOpsDate === dateKey
+            ? Math.max(0, Number(instDoc.backupOpsCount || 0))
+            : 0;
+        const remaining = Math.max(0, limit - rawUsed);
         return {
             dateKey,
-            used: 0,
-            limit: canOperate ? -1 : 0,
-            remaining: canOperate ? 999999 : 0,
+            used: rawUsed,
+            limit,
+            remaining,
             resetAt,
-            canOperate,
+            canOperate: status.isValid && status.featurePermissions.cloudSync === 'full' && remaining > 0,
         };
     }
     /**
-     * Authorizes backup/restore operation without daily operation caps.
+     * Authorizes and atomically consumes 1 combined daily backup/restore slot
+     * using optimistic concurrency control (`currentDocument.updateTime`) + requestId idempotency.
      */
     async authorizeOperation(instituteId, operation, requestId) {
         if (operation !== 'backup' && operation !== 'restore') {
@@ -4600,23 +4810,142 @@ class BackupQuotaService {
         if (!trimmedReqId || trimmedReqId.length < 4 || trimmedReqId.length > 128) {
             throw new AppError('Valid requestId (4-128 chars) is required', 400, 'INVALID_REQUEST_ID');
         }
+        // 1. Validate subscription and cloudSync entitlement first (consumes ZERO slots on rejection)
         const subService = new SubscriptionService(this.firestore, this.env);
         const status = await subService.getSubscriptionStatus(instituteId);
         if (!status.isValid || status.featurePermissions.cloudSync !== 'full') {
             throw new ForbiddenError('Cloud backup and restore require an active subscription or trial with Cloud Sync enabled.');
         }
+        const planLimit = status.quotas?.dailyBackupRestoreLimit ?? this.resolveConfiguredDefaultLimit();
+        const isUnlimited = planLimit < 0 || planLimit >= 999999;
+        const limit = isUnlimited ? 999999 : Math.max(0, planLimit);
+        if (limit <= 0) {
+            throw new ForbiddenError('Cloud backup/restore is not included in your current plan.');
+        }
         const { dateKey, resetAt } = getUtcDateKeyAndReset();
-        return {
-            authorized: true,
-            operation,
-            requestId: trimmedReqId,
-            dateKey,
-            used: 0,
-            limit: -1,
-            remaining: 999999,
-            resetAt,
-            canOperate: true,
-        };
+        const usageDocPath = `institutes/${instituteId}/usage/backup_${dateKey}`;
+        const idempDocPath = `institutes/${instituteId}/backup_ops_log/${trimmedReqId}`;
+        // 2. Idempotency check so network retries of the SAME logical backup/restore don't double-charge
+        const existingOp = await this.firestore.getDocument(idempDocPath);
+        if (existingOp && existingOp.dateKey === dateKey) {
+            return {
+                authorized: true,
+                operation: existingOp.operation || operation,
+                requestId: trimmedReqId,
+                dateKey,
+                used: existingOp.used ?? 1,
+                limit: existingOp.limit ?? limit,
+                remaining: existingOp.remaining ?? Math.max(0, limit - (existingOp.used ?? 1)),
+                resetAt: existingOp.resetAt || resetAt,
+                canOperate: (existingOp.remaining ?? 0) > 0,
+                idempotentReplay: true,
+            };
+        }
+        // 3. Atomic increment loop with optimistic concurrency control (up to 4 retries)
+        for (let attempt = 0; attempt < 4; attempt++) {
+            const [instDoc, usageDoc] = await Promise.all([
+                this.firestore.getDocument(`institutes/${instituteId}`),
+                this.firestore.getDocument(usageDocPath),
+            ]);
+            const currentFromUsage = usageDoc ? Number(usageDoc.count || 0) : null;
+            const currentFromInst = instDoc && instDoc.backupOpsDate === dateKey ? Number(instDoc.backupOpsCount || 0) : 0;
+            const currentUsed = Math.max(0, currentFromUsage ?? currentFromInst);
+            if (currentUsed >= limit) {
+                throw new AppError(`Daily cloud backup/restore limit reached (${limit}/${limit}). Next reset at ${resetAt}.`, 429, 'BACKUP_DAILY_LIMIT_REACHED');
+            }
+            const nextUsed = currentUsed + 1;
+            const remaining = Math.max(0, limit - nextUsed);
+            const writes = [
+                {
+                    currentDocument: usageDoc?._updateTime
+                        ? { updateTime: usageDoc._updateTime }
+                        : { exists: false },
+                    update: {
+                        name: usageDocPath,
+                        fields: {
+                            dateKey,
+                            count: nextUsed,
+                            limit,
+                            lastOperation: operation,
+                            lastRequestId: trimmedReqId,
+                            updatedAt: nowIso(),
+                        },
+                    },
+                },
+                {
+                    ...(instDoc?._updateTime ? { currentDocument: { updateTime: instDoc._updateTime } } : {}),
+                    update: {
+                        name: `institutes/${instituteId}`,
+                        fields: {
+                            backupOpsDate: dateKey,
+                            backupOpsCount: nextUsed,
+                            backupOpsLimit: limit,
+                            updatedAt: nowIso(),
+                        },
+                        updateMask: ['backupOpsDate', 'backupOpsCount', 'backupOpsLimit', 'updatedAt'],
+                    },
+                },
+                {
+                    currentDocument: { exists: false },
+                    update: {
+                        name: idempDocPath,
+                        fields: {
+                            requestId: trimmedReqId,
+                            operation,
+                            dateKey,
+                            used: nextUsed,
+                            limit,
+                            remaining,
+                            resetAt,
+                            createdAt: nowIso(),
+                        },
+                    },
+                },
+            ];
+            try {
+                await this.firestore.commitBatchWrites(writes);
+                return {
+                    authorized: true,
+                    operation,
+                    requestId: trimmedReqId,
+                    dateKey,
+                    used: nextUsed,
+                    limit,
+                    remaining,
+                    resetAt,
+                    canOperate: remaining > 0,
+                };
+            }
+            catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                const isConflict = msg.includes('FAILED_PRECONDITION') ||
+                    msg.includes('ALREADY_EXISTS') ||
+                    msg.includes('ABORTED') ||
+                    msg.includes('409') ||
+                    msg.includes('412');
+                if (isConflict && attempt < 3) {
+                    // Check idempotency again in case a duplicate concurrent request succeeded
+                    const replay = await this.firestore.getDocument(idempDocPath);
+                    if (replay && replay.dateKey === dateKey) {
+                        return {
+                            authorized: true,
+                            operation: replay.operation || operation,
+                            requestId: trimmedReqId,
+                            dateKey,
+                            used: replay.used ?? 1,
+                            limit: replay.limit ?? limit,
+                            remaining: replay.remaining ?? 0,
+                            resetAt: replay.resetAt || resetAt,
+                            canOperate: (replay.remaining ?? 0) > 0,
+                            idempotentReplay: true,
+                        };
+                    }
+                    continue;
+                }
+                throw err;
+            }
+        }
+        throw new AppError('Could not reserve daily backup operation slot due to contention', 409, 'CONTENTION');
     }
 }
 
@@ -4734,6 +5063,9 @@ class PaymentService {
         // Call Razorpay API to generate order
         const amountInSmallestUnit = Math.round(effectivePrice * 100);
         const authHeader = btoa(`${this.env.RAZORPAY_KEY_ID}:${this.env.RAZORPAY_KEY_SECRET}`);
+        // Generate collision-resistant receipt ID: <=40 chars, prefixed, UUID-based
+        // Format: rcpt_<8-char-institute>_<12-char-uuid> = ~25 chars total
+        const receiptId = `rcpt_${instituteId.substring(0, 8)}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
         const res = await fetch('https://api.razorpay.com/v1/orders', {
             method: 'POST',
             headers: {
@@ -4743,7 +5075,7 @@ class PaymentService {
             body: JSON.stringify({
                 amount: amountInSmallestUnit,
                 currency,
-                receipt: `rcpt_${instituteId.substring(0, 8)}_${Date.now()}`,
+                receipt: receiptId,
                 notes: {
                     instituteId,
                     planId: plan.id,
@@ -4814,17 +5146,33 @@ class PaymentService {
         if (!verifySignatureConstantTime(signatureBuffer, signature)) {
             throw new AppError('Invalid payment signature verification failed', 400, 'INVALID_SIGNATURE');
         }
-        const idempotencyKey = params.idempotencyKey || `pay_${paymentId}`;
+        // Derive idempotency key from paymentId + orderId if not provided (Razorpay guarantees unique pair)
+        const idempotencyKey = params.idempotencyKey || `pay_${paymentId}_${orderId}`;
         const idempotencyDocPath = `subscription_idempotency/${instituteId}_${idempotencyKey}`;
         // Check scoped idempotency cache with parameter binding validation
         const cachedIdempotency = await this.firestore.getDocument(idempotencyDocPath);
         if (cachedIdempotency) {
             // Validate that stored parameters match incoming request exactly BEFORE checking result
+            // Core identity parameters (always validated)
             if (cachedIdempotency.paymentId !== paymentId ||
                 cachedIdempotency.orderId !== orderId ||
                 cachedIdempotency.instituteId !== instituteId ||
-                (cachedIdempotency.planId && cachedIdempotency.planId !== plan.id)) {
-                throw new ConflictError('Idempotency key reuse detected with mismatched payment parameters');
+                cachedIdempotency.planId !== plan.id) {
+                throw new ConflictError('Idempotency key reuse detected with mismatched payment parameters (order_id/payment_id/instituteId/planId)');
+            }
+            // Optional: validate amount/currency only if present in cached document
+            if (cachedIdempotency.amount !== undefined) {
+                const isAnnualOrder = Boolean(cachedIdempotency.result?.isAnnual);
+                const expectedPrice = isAnnualOrder ? (plan.annualPrice || plan.price * 12) : plan.price;
+                if (cachedIdempotency.amount !== expectedPrice) {
+                    throw new ConflictError('Idempotency key reuse detected with mismatched payment amount');
+                }
+            }
+            if (cachedIdempotency.currency !== undefined) {
+                const expectedCurrency = (plan.currency || 'INR').toUpperCase();
+                if (cachedIdempotency.currency !== expectedCurrency) {
+                    throw new ConflictError('Idempotency key reuse detected with mismatched payment currency');
+                }
             }
             if (cachedIdempotency.result) {
                 return cachedIdempotency.result;
@@ -4865,6 +5213,10 @@ class PaymentService {
             validUntil: endAt.toISOString(),
         };
         // Concurrency-safe atomic commit with existence precondition on subscription_payments/${paymentId}
+        // Use cached idempotency isAnnual if available, otherwise fall back to orderDoc
+        const finalIsAnnualOrder = Boolean(cachedIdempotency?.result?.isAnnual ?? orderDoc?.isAnnual ?? false);
+        const finalExpectedPrice = finalIsAnnualOrder ? (plan.annualPrice || plan.price * 12) : plan.price;
+        const finalCurrency = (orderDoc?.currency || plan.currency || 'INR').toUpperCase();
         try {
             await this.firestore.commitBatchWrites([
                 {
@@ -4878,9 +5230,9 @@ class PaymentService {
                             razorpayPaymentId: paymentId,
                             planId: plan.id,
                             planVersion: plan.version,
-                            amount: expectedPrice,
-                            isAnnual: isAnnualOrder,
-                            currency,
+                            amount: finalExpectedPrice,
+                            isAnnual: finalIsAnnualOrder,
+                            currency: finalCurrency,
                             status: 'captured',
                             subscriptionId,
                             verifiedAt: nowIso(),
@@ -4898,9 +5250,9 @@ class PaymentService {
                             planVersion: plan.version,
                             planName: plan.name,
                             planSnapshot: plan,
-                            amount: expectedPrice,
-                            isAnnual: isAnnualOrder,
-                            currency,
+                            amount: finalExpectedPrice,
+                            isAnnual: finalIsAnnualOrder,
+                            currency: finalCurrency,
                             currencySymbol: plan.currencySymbol,
                             status: 'active',
                             startAt: startAt.toISOString(),
@@ -4983,7 +5335,10 @@ class PaymentService {
                             orderId,
                             instituteId,
                             planId: plan.id,
+                            amount: finalExpectedPrice,
+                            currency: finalCurrency,
                             createdAt: nowIso(),
+                            expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(), // 24-hour TTL
                         },
                     },
                 },
@@ -5031,6 +5386,15 @@ class PaymentService {
             const instituteId = paymentEntity?.notes?.instituteId || orderEntity?.notes?.instituteId;
             const planId = paymentEntity?.notes?.planId || orderEntity?.notes?.planId || '';
             if (paymentId && orderId && instituteId) {
+                // Use same idempotency key derivation as verifyPayment: pay_${paymentId}_${orderId}
+                const idempotencyKey = `pay_${paymentId}_${orderId}`;
+                const idempotencyDocPath = `subscription_idempotency/${instituteId}_${idempotencyKey}`;
+                // Check idempotency cache first (converges with client verifyPayment)
+                const cachedIdempotency = await this.firestore.getDocument(idempotencyDocPath);
+                if (cachedIdempotency?.result) {
+                    // Already processed via client or previous webhook - return success
+                    return { success: true, event: event.event, received: true, idempotentReplay: true };
+                }
                 const existingPayment = await this.firestore.getDocument(`subscription_payments/${paymentId}`);
                 if (!existingPayment) {
                     const plans = await this.getAllPlans();
@@ -5055,6 +5419,15 @@ class PaymentService {
                     const endAt = addDays(startAt, durationDays);
                     const subscriptionId = `sub_${instituteId}_${Date.now()}`;
                     const licenseKey = `LIC-PAID-${plan.id.toUpperCase()}-${Date.now().toString().slice(-6)}`;
+                    const result = {
+                        success: true,
+                        configured: true,
+                        subscriptionId,
+                        licenseKey,
+                        planId: plan.id,
+                        status: 'active',
+                        validUntil: endAt.toISOString(),
+                    };
                     await this.firestore.commitBatchWrites([
                         {
                             currentDocument: { exists: false },
@@ -5145,6 +5518,36 @@ class PaymentService {
                                     'validUntil',
                                     'updatedAt',
                                 ],
+                            },
+                        },
+                        {
+                            update: {
+                                name: `subscription_audit_logs/log_${Date.now()}`,
+                                fields: {
+                                    action: 'PAYMENT_VERIFIED_SUBSCRIPTION_ACTIVATED',
+                                    instituteId,
+                                    performedBy: 'webhook',
+                                    oldValue: 'pending_or_trial',
+                                    newValue: `active_${plan.id}`,
+                                    reason: `Razorpay webhook payment captured: ${paymentId}`,
+                                    timestamp: nowIso(),
+                                },
+                            },
+                        },
+                        {
+                            update: {
+                                name: idempotencyDocPath,
+                                fields: {
+                                    result,
+                                    paymentId,
+                                    orderId,
+                                    instituteId,
+                                    planId: plan.id,
+                                    amount: effectivePrice,
+                                    currency,
+                                    createdAt: nowIso(),
+                                    expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(), // 24-hour TTL
+                                },
                             },
                         },
                     ]);
@@ -5256,12 +5659,12 @@ class ExpiryService {
         if (attemptCount === 1) {
             await this.firestore
                 .createDocument(`institutes/${instituteId}`, 'notifications', {
-                    title,
-                    message: body,
-                    type: 'subscription',
-                    createdAt: nowIso(),
-                    read: false,
-                })
+                title,
+                message: body,
+                type: 'subscription',
+                createdAt: nowIso(),
+                read: false,
+            })
                 .catch((e) => console.warn('In-app notification write notice:', e));
         }
         // 5. Fetch device FCM token if available (supports both settings/fcm and root institute doc)
@@ -6261,7 +6664,16 @@ async function authenticateRequest(request, env, clientSuppliedInstituteId) {
         clientSuppliedInstituteId.trim() !== instituteId) {
         throw new ForbiddenError('Forbidden: Cross-institute access denied. Institute ID does not match authenticated user');
     }
+    // Apply subscription rate limiting using verified UID
+    await applySubscriptionRateLimit(env, user.uid);
     return { user, instituteId };
+}
+async function applySubscriptionRateLimit(env, userUid) {
+    const rateLimit = createRateLimiter(env, 'subscription');
+    const result = await rateLimit(new Request('http://internal'), () => `uid:${userUid}`);
+    if (!result.allowed) {
+        throw new ForbiddenError(`Rate limit exceeded. Retry after ${result.retryAfter} seconds.`);
+    }
 }
 async function assertInstituteOperational(firestore, instituteId) {
     const inst = await firestore
@@ -6356,6 +6768,20 @@ async function handleRazorpayWebhook(request, env, firestore, origin = null) {
 }
 
 // === src/routes/admin-routes.ts ===
+/**
+ * Extracts and normalizes Bearer token from Authorization header.
+ * Handles case-insensitive "Bearer" prefix and trims whitespace.
+ */
+function extractBearerToken(authHeader) {
+    if (!authHeader)
+        return null;
+    const parts = authHeader.trim().split(/\s+/);
+    if (parts.length !== 2)
+        return null;
+    if (parts[0].toLowerCase() !== 'bearer')
+        return null;
+    return parts[1].trim();
+}
 async function authenticateAdmin(request, env, firestore) {
     const authHeader = request.headers.get('Authorization');
     const apiKeyHeader = request.headers.get('X-Admin-Api-Key');
@@ -6364,11 +6790,14 @@ async function authenticateAdmin(request, env, firestore) {
         const expectedKey = env.ADMIN_API_KEY.trim();
         const serverAdminUid = env.ADMIN_ID || env.ADMIN_UID || env.ADMIN_BOOTSTRAP_UID || 'node_admin_server';
         if (apiKeyHeader && timingSafeEqualStrings(apiKeyHeader.trim(), expectedKey)) {
+            // Apply admin rate limiting for API key auth
+            await applyAdminRateLimit(env, serverAdminUid);
             return { uid: serverAdminUid, role: 'admin' };
         }
-        if (authHeader &&
-            authHeader.startsWith('Bearer ') &&
-            timingSafeEqualStrings(authHeader.substring(7).trim(), expectedKey)) {
+        // Normalize Bearer auth header: case-insensitive "Bearer" prefix, trim spaces
+        const bearerToken = extractBearerToken(authHeader);
+        if (bearerToken && timingSafeEqualStrings(bearerToken, expectedKey)) {
+            await applyAdminRateLimit(env, serverAdminUid);
             return { uid: serverAdminUid, role: 'admin' };
         }
     }
@@ -6379,7 +6808,16 @@ async function authenticateAdmin(request, env, firestore) {
     const token = authHeader.substring(7).trim();
     const user = await verifyFirebaseIdToken(token, env.FIREBASE_PROJECT_ID, env);
     await verifyAdminUser(user.uid, env, firestore);
+    // Apply admin rate limiting using verified UID
+    await applyAdminRateLimit(env, user.uid);
     return user;
+}
+async function applyAdminRateLimit(env, adminUid) {
+    const rateLimit = createRateLimiter(env, 'admin');
+    const result = await rateLimit(new Request('http://internal'), () => `uid:${adminUid}`);
+    if (!result.allowed) {
+        throw new ForbiddenError(`Rate limit exceeded. Retry after ${result.retryAfter} seconds.`);
+    }
 }
 async function withAdminIdempotency(request, bodyKey, firestore, adminUid, metadata, origin, action) {
     const idempotencyKey = (typeof bodyKey === 'string' ? bodyKey : undefined) ||
@@ -6393,12 +6831,14 @@ async function withAdminIdempotency(request, bodyKey, firestore, adminUid, metad
             return jsonResponse({ success: true, data: cached.result, idempotentReplay: true }, 200, origin);
         }
         const result = await action();
+        const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(); // 24-hour TTL
         await firestore.setDocument(cacheKey, {
             adminUid,
             idempotencyKey: trimmedKey,
             ...metadata,
             result,
             createdAt: new Date().toISOString(),
+            expiresAt,
         });
         return jsonResponse({ success: true, data: result }, 200, origin);
     }
@@ -6619,6 +7059,39 @@ async function handleAdminUpdateFeatures(request, env, firestore, origin = null)
         success: true,
         features,
         message: 'Global feature registry updated successfully',
+    }, 200, origin);
+}
+async function handleAdminDeleteFeatureOverride(request, featureId, env, firestore, origin = null) {
+    const admin = await authenticateAdmin(request, env, firestore);
+    if (!isKnownFeatureId(featureId)) {
+        throw new AppError(`Unknown feature ID: ${featureId}`, 400, 'INVALID_FEATURE_ID');
+    }
+    const existingDoc = await firestore
+        .getDocument('system_config/features')
+        .catch(() => null);
+    const previousValue = existingDoc?.features?.[featureId] || {};
+    const merged = { ...(existingDoc?.features || {}) };
+    // Remove the override for this feature (reset to canonical defaults)
+    delete merged[featureId];
+    await firestore.setDocument('system_config/features', {
+        features: merged,
+        updatedAt: nowIso(),
+        updatedBy: admin.uid,
+    });
+    await firestore.createDocument('audit_logs', crypto.randomUUID(), {
+        action: 'GLOBAL_FEATURE_OVERRIDE_DELETED',
+        operator: admin.uid,
+        target: 'system_config/features',
+        featureId,
+        previousValue,
+        newValue: null,
+        createdAt: nowIso(),
+    });
+    const features = await resolveFeatureRegistry(firestore);
+    return jsonResponse({
+        success: true,
+        features,
+        message: `Feature override for "${featureId}" deleted, reset to defaults`,
     }, 200, origin);
 }
 async function handleAdminUpdateInstituteRestrictions(request, env, firestore, origin = null) {
@@ -6843,6 +7316,24 @@ async function handleAdminDeleteAnnouncement(request, announcementId, env, fires
 // === src/index.ts ===
 export default {
     async fetch(request, env, ctx) {
+        // Fail-closed production config validation (runs on every request for defense-in-depth)
+        try {
+            validateProductionConfig(env);
+        }
+        catch (err) {
+            const error = err instanceof Error ? err : new Error(String(err));
+            console.error('[SECURITY_CONFIG_ERROR]', error.message);
+            return new Response(JSON.stringify({
+                success: false,
+                error: {
+                    code: 'SECURITY_CONFIG_ERROR',
+                    message: error.message,
+                },
+            }), {
+                status: 500,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }
         const allowedOriginsConfig = env.ALLOWED_ORIGINS || env.PUBLIC_APP_ORIGIN;
         const cors = resolveCorsOrigin(request, allowedOriginsConfig);
         // 1. Handle CORS preflight
@@ -6866,6 +7357,29 @@ export default {
         const url = new URL(request.url);
         const path = url.pathname.replace(/\/+$/, '') || '/';
         const method = request.method.toUpperCase();
+        // 3b. Early webhook signature verification for /subscription/webhook (before rate limiting)
+        // This ensures invalid signatures are rejected without consuming rate limit quota
+        if (path === '/subscription/webhook' && method === 'POST') {
+            const signatureHeader = request.headers.get('X-Razorpay-Signature') ||
+                request.headers.get('x-razorpay-signature');
+            const webhookSecret = env.RAZORPAY_WEBHOOK_SECRET;
+            if (!webhookSecret || webhookSecret.trim().length === 0) {
+                return errorResponse(new Error('Razorpay webhook secret not configured'), allowOrigin);
+            }
+            if (!signatureHeader) {
+                return errorResponse(new AppError('Missing X-Razorpay-Signature header', 400), allowOrigin);
+            }
+            const rawBody = await request.text();
+            const encoder = new TextEncoder();
+            const keyData = encoder.encode(webhookSecret);
+            const key = await crypto.subtle.importKey('raw', keyData, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+            const signatureBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(rawBody));
+            if (!verifySignatureConstantTime(signatureBuffer, signatureHeader)) {
+                return errorResponse(new AppError('Invalid webhook signature', 400, 'INVALID_WEBHOOK_SIGNATURE'), allowOrigin);
+            }
+            // Re-create request with consumed body for downstream handler
+            request = new Request(request, { body: rawBody });
+        }
         // 3. Request Body Size Enforcement (1MB max payload to prevent DoS)
         const MAX_BODY_SIZE = 1024 * 1024;
         const contentLength = request.headers.get('content-length');
@@ -6885,6 +7399,9 @@ export default {
             });
         }
         // 4. Category-specific rate limiting
+        // Note: For authenticated routes (/admin/*, /subscription/*, /backup/*), rate limiting is applied
+        // AFTER JWT verification in the respective route handlers using verified UID.
+        // Here we only rate limit public/unauthenticated endpoints.
         let rateLimitResult;
         if (path.startsWith('/auth/otp/')) {
             rateLimitResult = await createRateLimiter(env, 'otp')(request, rateLimitKeys.byIp);
@@ -6892,17 +7409,15 @@ export default {
         else if (path.startsWith('/auth/')) {
             rateLimitResult = await createRateLimiter(env, 'auth')(request, rateLimitKeys.byIp);
         }
-        else if (path.startsWith('/admin/')) {
-            rateLimitResult = await createRateLimiter(env, 'admin')(request, rateLimitKeys.byUserId);
-        }
         else if (path === '/subscription/webhook') {
             rateLimitResult = await createRateLimiter(env, 'subscription')(request, rateLimitKeys.byIp);
         }
-        else if ((path.startsWith('/subscription/') &&
-            path !== '/subscription/plans' &&
-            path !== '/subscription/features') ||
-            path.startsWith('/backup/')) {
-            rateLimitResult = await createRateLimiter(env, 'subscription')(request, rateLimitKeys.byUserId);
+        else if (path === '/subscription/plans' || path === '/subscription/features') {
+            rateLimitResult = await createRateLimiter(env, 'public')(request, rateLimitKeys.byIp);
+        }
+        else if (path.startsWith('/admin/') || path.startsWith('/subscription/') || path.startsWith('/backup/')) {
+            // Skip top-level rate limiting; applied after auth in route handlers
+            rateLimitResult = { allowed: true, headers: {}, retryAfter: undefined };
         }
         else {
             rateLimitResult = await createRateLimiter(env, 'public')(request, rateLimitKeys.byIp);
@@ -7115,6 +7630,12 @@ export default {
             if (path === '/admin/features' && method === 'POST') {
                 return await handleAdminUpdateFeatures(request, env, firestore, allowOrigin);
             }
+            if (path.startsWith('/admin/features/') && method === 'DELETE') {
+                const featureId = decodeURIComponent(path.substring('/admin/features/'.length));
+                if (featureId && !featureId.includes('/')) {
+                    return await handleAdminDeleteFeatureOverride(request, featureId, env, firestore, allowOrigin);
+                }
+            }
             if (path === '/admin/institutes/restrictions' && method === 'POST') {
                 return await handleAdminUpdateInstituteRestrictions(request, env, firestore, allowOrigin);
             }
@@ -7144,18 +7665,18 @@ export default {
         ctx.waitUntil(expiryService
             .processDailyExpirations()
             .then((result) => {
-                console.log(`[Cron Trigger] Complete. Processed: ${result.processed}, Expired: ${result.expired}, Notifications Sent: ${result.notificationsSent}`);
-            })
+            console.log(`[Cron Trigger] Complete. Processed: ${result.processed}, Expired: ${result.expired}, Notifications Sent: ${result.notificationsSent}`);
+        })
             .catch((err) => {
-                console.error('[Cron Trigger Error] Failed hourly processing:', err);
-            }));
+            console.error('[Cron Trigger Error] Failed hourly processing:', err);
+        }));
         ctx.waitUntil(processDueAnnouncements(env, firestore)
             .then((result) => {
-                console.log(`[Cron Trigger] Announcements complete. Processed: ${result.processed}, Published: ${result.published}, Pushed: ${result.pushed}, Failed: ${result.failed}, Expired: ${result.expired}`);
-            })
+            console.log(`[Cron Trigger] Announcements complete. Processed: ${result.processed}, Published: ${result.published}, Pushed: ${result.pushed}, Failed: ${result.failed}, Expired: ${result.expired}`);
+        })
             .catch((err) => {
-                console.error('[Cron Trigger Error] Failed announcement processing:', err);
-            }));
+            console.error('[Cron Trigger Error] Failed announcement processing:', err);
+        }));
     },
 };
-export { SubscriptionService, TrialService, BackupQuotaService, PaymentService, ExpiryService, AdminService, AnalyticsService, FirestoreClient, SUBSCRIPTION_PLANS, SCREEN_KEYS, FEATURE_KEYS, CANONICAL_FEATURES, isKnownFeatureId, resolveEffectiveEntitlements, updateGlobalFeatureOverrides, handleAdminUpdateFeatures, handleAdminUpdateInstituteRestrictions, handleAdminRevalidateLicense, resolveAppConfig, updateAppConfig, listAnnouncements, listActiveAnnouncementsForInstitute, previewAnnouncementAudience, processDueAnnouncements, saveAnnouncement, deleteAnnouncement, normalizePlanDef, sanitizePlanPayload, createDynamicPlan, updateDynamicPlan, setDynamicPlanStatus, deleteOrArchiveDynamicPlan, DEFAULT_TRIAL_DAYS, timingSafeEqualBytes, timingSafeEqualStrings, hexToBytes, verifySignatureConstantTime, rateLimitKeys, EmailService, buildOtpEmailTemplate, buildLoginNotificationTemplate, sanitizeHeaderValue, dotStuffSmtpBody, OtpService, OTP_EXPIRY_MS, OTP_RATE_LIMIT_WINDOW_MS, OTP_MAX_ATTEMPTS, generateNumericOtp, hashOtp, };
+export { SubscriptionService, TrialService, BackupQuotaService, PaymentService, ExpiryService, AdminService, AnalyticsService, FirestoreClient, SUBSCRIPTION_PLANS, SCREEN_KEYS, FEATURE_KEYS, CANONICAL_FEATURES, isKnownFeatureId, resolveEffectiveEntitlements, updateGlobalFeatureOverrides, handleAdminUpdateFeatures, handleAdminUpdateInstituteRestrictions, handleAdminRevalidateLicense, resolveAppConfig, updateAppConfig, listAnnouncements, listActiveAnnouncementsForInstitute, previewAnnouncementAudience, processDueAnnouncements, saveAnnouncement, deleteAnnouncement, normalizePlanDef, sanitizePlanPayload, createDynamicPlan, updateDynamicPlan, setDynamicPlanStatus, deleteOrArchiveDynamicPlan, DEFAULT_TRIAL_DAYS, timingSafeEqualBytes, timingSafeEqualStrings, hexToBytes, verifySignatureConstantTime, rateLimitKeys, EmailService, buildOtpEmailTemplate, buildLoginNotificationTemplate, sanitizeHeaderValue, dotStuffSmtpBody, OtpService, OTP_EXPIRY_MS, OTP_RATE_LIMIT_WINDOW_MS, OTP_MAX_ATTEMPTS, generateNumericOtp, hashOtp, validateProductionConfig, resolveMatchedInstitutesPaginated, resolveInstituteFcmTokens, signLicensePayload, verifySignedLicenseEnvelope, createRateLimiter, withAdminIdempotency, AnnouncementTargetTypeValues, };
