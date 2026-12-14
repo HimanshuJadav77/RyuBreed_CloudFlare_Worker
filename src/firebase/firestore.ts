@@ -114,7 +114,8 @@ export class FirestoreClient {
 
   constructor(env: Env) {
     this.env = env;
-    const emuHost = String(env.FIRESTORE_EMULATOR_HOST || '').trim();
+    const isProdEnv = String(env.ENVIRONMENT || '').toLowerCase() === 'production';
+    const emuHost = isProdEnv ? '' : String(env.FIRESTORE_EMULATOR_HOST || '').trim();
     if (emuHost) {
       const cleanHost = emuHost.replace(/^https?:\/\//, '').replace(/\/+$/, '');
       this.baseUrl = `http://${cleanHost}/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents`;
@@ -124,7 +125,8 @@ export class FirestoreClient {
   }
 
   private async fetchAuth(url: string, init?: RequestInit): Promise<Response> {
-    const isEmulator = Boolean(String(this.env.FIRESTORE_EMULATOR_HOST || '').trim());
+    const isProdEnv = String(this.env.ENVIRONMENT || '').toLowerCase() === 'production';
+    const isEmulator = !isProdEnv && Boolean(String(this.env.FIRESTORE_EMULATOR_HOST || '').trim());
     const token = isEmulator ? 'owner' : await getGoogleOAuthToken(this.env);
     const headers = new Headers(init?.headers);
     headers.set('Authorization', `Bearer ${token}`);

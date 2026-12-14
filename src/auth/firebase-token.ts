@@ -146,7 +146,8 @@ async function checkUserRevocation(env: Env, uid: string, authTime?: number): Pr
   }
 
   try {
-    const authEmu = String(env.FIREBASE_AUTH_EMULATOR_HOST || '').trim();
+    const isProdEnv = String(env.ENVIRONMENT || '').toLowerCase() === 'production';
+    const authEmu = isProdEnv ? '' : String(env.FIREBASE_AUTH_EMULATOR_HOST || '').trim();
     const accessToken = authEmu ? 'owner' : await getGoogleOAuthToken(env);
     const projectId = env.FIREBASE_PROJECT_ID;
     const authBase = authEmu
@@ -230,7 +231,8 @@ export async function verifyFirebaseIdToken(
     throw new UnauthorizedError('Failed to parse JWT header or payload');
   }
 
-  const isEmulatorMode = Boolean(String(env?.FIREBASE_AUTH_EMULATOR_HOST || '').trim());
+  const isProdEnv = String(env?.ENVIRONMENT || '').toLowerCase() === 'production';
+  const isEmulatorMode = !isProdEnv && Boolean(String(env?.FIREBASE_AUTH_EMULATOR_HOST || '').trim());
   const isEmulatorToken = isEmulatorMode && header.alg === 'none';
 
   if (!isEmulatorToken && (header.alg !== 'RS256' || !header.kid)) {

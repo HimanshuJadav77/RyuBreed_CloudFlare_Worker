@@ -58,7 +58,10 @@ export async function sendFcmNotificationDetailed(
     return { token: payload.token || '', success: false, error: 'EMPTY_TOKEN' };
   }
 
-  if (env.DISABLE_EXTERNAL_FCM === '1' || Boolean(String(env.FIRESTORE_EMULATOR_HOST || '').trim())) {
+  if (
+    String(env.ENVIRONMENT || '').toLowerCase() !== 'production' &&
+    (env.DISABLE_EXTERNAL_FCM === '1' || Boolean(String(env.FIRESTORE_EMULATOR_HOST || '').trim()))
+  ) {
     return { token: payload.token, success: true };
   }
 

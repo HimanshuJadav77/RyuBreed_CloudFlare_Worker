@@ -727,7 +727,8 @@ async function sendFcmNotificationDetailed(env, payload) {
     if (!payload.token || payload.token.trim().length === 0) {
         return { token: payload.token || '', success: false, error: 'EMPTY_TOKEN' };
     }
-    if (env.DISABLE_EXTERNAL_FCM === '1' || Boolean(String(env.FIRESTORE_EMULATOR_HOST || '').trim())) {
+    if (String(env.ENVIRONMENT || '').toLowerCase() !== 'production' &&
+        (env.DISABLE_EXTERNAL_FCM === '1' || Boolean(String(env.FIRESTORE_EMULATOR_HOST || '').trim()))) {
         return { token: payload.token, success: true };
     }
     try {
@@ -869,7 +870,8 @@ class FirestoreClient {
     baseUrl;
     constructor(env) {
         this.env = env;
-        const emuHost = String(env.FIRESTORE_EMULATOR_HOST || '').trim();
+        const isProdEnv = String(env.ENVIRONMENT || '').toLowerCase() === 'production';
+        const emuHost = isProdEnv ? '' : String(env.FIRESTORE_EMULATOR_HOST || '').trim();
         if (emuHost) {
             const cleanHost = emuHost.replace(/^https?:\/\//, '').replace(/\/+$/, '');
             this.baseUrl = `http://${cleanHost}/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents`;
@@ -879,7 +881,8 @@ class FirestoreClient {
         }
     }
     async fetchAuth(url, init) {
-        const isEmulator = Boolean(String(this.env.FIRESTORE_EMULATOR_HOST || '').trim());
+        const isProdEnv = String(this.env.ENVIRONMENT || '').toLowerCase() === 'production';
+        const isEmulator = !isProdEnv && Boolean(String(this.env.FIRESTORE_EMULATOR_HOST || '').trim());
         const token = isEmulator ? 'owner' : await getGoogleOAuthToken(this.env);
         const headers = new Headers(init?.headers);
         headers.set('Authorization', `Bearer ${token}`);
@@ -1208,7 +1211,8 @@ async function checkUserRevocation(env, uid, authTime) {
         return;
     }
     try {
-        const authEmu = String(env.FIREBASE_AUTH_EMULATOR_HOST || '').trim();
+        const isProdEnv = String(env.ENVIRONMENT || '').toLowerCase() === 'production';
+        const authEmu = isProdEnv ? '' : String(env.FIREBASE_AUTH_EMULATOR_HOST || '').trim();
         const accessToken = authEmu ? 'owner' : await getGoogleOAuthToken(env);
         const projectId = env.FIREBASE_PROJECT_ID;
         const authBase = authEmu
@@ -1275,7 +1279,8 @@ async function verifyFirebaseIdToken(token, expectedProjectId, env // Optional e
     catch {
         throw new UnauthorizedError('Failed to parse JWT header or payload');
     }
-    const isEmulatorMode = Boolean(String(env?.FIREBASE_AUTH_EMULATOR_HOST || '').trim());
+    const isProdEnv = String(env?.ENVIRONMENT || '').toLowerCase() === 'production';
+    const isEmulatorMode = !isProdEnv && Boolean(String(env?.FIREBASE_AUTH_EMULATOR_HOST || '').trim());
     const isEmulatorToken = isEmulatorMode && header.alg === 'none';
     if (!isEmulatorToken && (header.alg !== 'RS256' || !header.kid)) {
         throw new UnauthorizedError('Invalid JWT header algorithm or missing key ID');
