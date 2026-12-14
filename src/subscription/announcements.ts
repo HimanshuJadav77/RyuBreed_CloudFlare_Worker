@@ -308,7 +308,9 @@ async function resolveMatchedInstitutes(
       const sub = await resolveSubscriptionForInstitute(firestore, instituteId, inst);
       const ctx = resolveInstituteTargetContext({ ...inst, instituteId }, sub);
       if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx, expiringWithinDays, nowMs)) {
-        matched.push({ ...ctx, name: String(inst.name || instituteId) });
+        const instTokens = new Set<string>();
+        collectTokens(inst, instTokens);
+        matched.push({ ...ctx, name: String(inst.name || instituteId), preloadedTokens: Array.from(instTokens) } as MatchedInstitute);
       }
     }
     return matched;
@@ -338,7 +340,9 @@ async function resolveMatchedInstitutes(
     const sub = (activeSubId ? subById.get(activeSubId) : null) || subByInst.get(iid) || null;
     const ctx = resolveInstituteTargetContext(inst, sub);
     if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx, expiringWithinDays, nowMs)) {
-      matched.push({ ...ctx, name: String(inst.name || iid) });
+      const instTokens = new Set<string>();
+      collectTokens(inst, instTokens);
+      matched.push({ ...ctx, name: String(inst.name || iid), preloadedTokens: Array.from(instTokens) } as MatchedInstitute);
     }
   }
   return matched;
@@ -471,9 +475,34 @@ function collectTokens(source: Record<string, unknown> | null, tokens: Set<strin
 
 export async function resolveInstituteFcmTokens(
   firestore: FirestoreClient,
-  ctx: InstituteTargetContext
+  ctx: InstituteTargetContext & { preloadedTokens?: string[] },
+  options: {
+    skipPerInstituteFallback?: boolean;
+    preloadedDenormMap?: Map<string, string[]>;
+    preloadedUserMap?: Map<string, string[]>;
+  } = {}
 ): Promise<string[]> {
   const tokens = new Set<string>();
+
+  if (Array.isArray(ctx.preloadedTokens)) {
+    for (const t of ctx.preloadedTokens) {
+      if (typeof t === 'string' && t.trim()) tokens.add(t.trim());
+    }
+  }
+
+  const denormFromBatch = options.preloadedDenormMap?.get(ctx.instituteId);
+  if (denormFromBatch?.length) {
+    for (const t of denormFromBatch) tokens.add(t);
+  }
+  const userOwnerId = ctx.ownerUid || ctx.instituteId;
+  const userFromBatch = options.preloadedUserMap?.get(userOwnerId);
+  if (userFromBatch?.length) {
+    for (const t of userFromBatch) tokens.add(t);
+  }
+
+  if (options.skipPerInstituteFallback) {
+    return Array.from(tokens);
+  }
 
   // 1. Try denormalized institute_fcm_tokens lookup first (fast path)
   const denormalizedTokens = await firestore
@@ -556,7 +585,9 @@ export async function resolveMatchedInstitutesPaginated(
       const sub = await resolveSubscriptionForInstitute(firestore, instituteId, inst);
       const ctx = resolveInstituteTargetContext({ ...inst, instituteId }, sub);
       if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx, expiringWithinDays, nowMs)) {
-        matched.push({ ...ctx, name: String(inst.name || instituteId) });
+        const instTokens = new Set<string>();
+        collectTokens(inst, instTokens);
+        matched.push({ ...ctx, name: String(inst.name || instituteId), preloadedTokens: Array.from(instTokens) } as MatchedInstitute);
       }
     }
 
@@ -592,7 +623,9 @@ export async function resolveMatchedInstitutesPaginated(
     const sub = (activeSubId ? subById.get(activeSubId) : null) || subByInst.get(iid) || null;
     const ctx = resolveInstituteTargetContext(inst, sub);
     if (matchesTargetContext(targetType, targetInstituteIds, targetPlanIds, ctx, expiringWithinDays, nowMs)) {
-      matched.push({ ...ctx, name: String(inst.name || iid) });
+      const instTokens = new Set<string>();
+      collectTokens(inst, instTokens);
+      matched.push({ ...ctx, name: String(inst.name || iid), preloadedTokens: Array.from(instTokens) } as MatchedInstitute);
     }
   }
 
@@ -691,8 +724,42 @@ async function dispatchAnnouncementPush(
   );
 
   const recipientBatch = matched.slice(0, MAX_PUSH_RECIPIENTS);
+  let tokenOptions: {
+    skipPerInstituteFallback?: boolean;
+    preloadedDenormMap?: Map<string, string[]>;
+    preloadedUserMap?: Map<string, string[]>;
+  } = {};
+
+  if (recipientBatch.length > 5) {
+    const [denormDocs, userDocs] = await Promise.all([
+      firestore.runQuery('fcm_tokens', [], 1000).catch(() => []),
+      firestore.runQuery('users', [], 1000).catch(() => []),
+    ]);
+    const preloadedDenormMap = new Map<string, string[]>();
+    for (const d of denormDocs) {
+      const id = String(d.instituteId || d._id || d.id || '').trim();
+      if (!id) continue;
+      const set = new Set<string>();
+      collectTokens(d, set);
+      if (set.size > 0) preloadedDenormMap.set(id, Array.from(set));
+    }
+    const preloadedUserMap = new Map<string, string[]>();
+    for (const u of userDocs) {
+      const id = String(u.uid || u._id || u.id || '').trim();
+      if (!id) continue;
+      const set = new Set<string>();
+      collectTokens(u, set);
+      if (set.size > 0) preloadedUserMap.set(id, Array.from(set));
+    }
+    tokenOptions = {
+      skipPerInstituteFallback: true,
+      preloadedDenormMap,
+      preloadedUserMap,
+    };
+  }
+
   const tokenGroups = await Promise.all(
-    recipientBatch.map(async (ctx) => resolveInstituteFcmTokens(firestore, ctx))
+    recipientBatch.map(async (ctx) => resolveInstituteFcmTokens(firestore, ctx, tokenOptions))
   );
   const tokens = Array.from(new Set(tokenGroups.flat()));
 
