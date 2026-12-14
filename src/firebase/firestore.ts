@@ -114,11 +114,18 @@ export class FirestoreClient {
 
   constructor(env: Env) {
     this.env = env;
-    this.baseUrl = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents`;
+    const emuHost = String(env.FIRESTORE_EMULATOR_HOST || '').trim();
+    if (emuHost) {
+      const cleanHost = emuHost.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+      this.baseUrl = `http://${cleanHost}/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents`;
+    } else {
+      this.baseUrl = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents`;
+    }
   }
 
   private async fetchAuth(url: string, init?: RequestInit): Promise<Response> {
-    const token = await getGoogleOAuthToken(this.env);
+    const isEmulator = Boolean(String(this.env.FIRESTORE_EMULATOR_HOST || '').trim());
+    const token = isEmulator ? 'owner' : await getGoogleOAuthToken(this.env);
     const headers = new Headers(init?.headers);
     headers.set('Authorization', `Bearer ${token}`);
     headers.set('Content-Type', 'application/json');
@@ -220,7 +227,7 @@ export class FirestoreClient {
   }
 
   async runQuery(collectionId: string, filters?: { field: string; op: 'EQUAL' | 'GREATER_THAN' | 'LESS_THAN_OR_EQUAL' | 'IN' | 'NOT_IN' | 'ARRAY_CONTAINS' | 'ARRAY_CONTAINS_ANY'; value: unknown }[], limit = 100): Promise<Record<string, unknown>[]> {
-    const url = `https://firestore.googleapis.com/v1/projects/${this.env.FIREBASE_PROJECT_ID}/databases/(default)/documents:runQuery`;
+    const url = `${this.baseUrl}:runQuery`;
 
     const structuredQuery: Record<string, unknown> = {
       from: [{ collectionId }],
@@ -335,7 +342,7 @@ export class FirestoreClient {
       delete?: string;
     }>
   ): Promise<void> {
-    const url = `https://firestore.googleapis.com/v1/projects/${this.env.FIREBASE_PROJECT_ID}/databases/(default)/documents:commit`;
+    const url = `${this.baseUrl}:commit`;
 
     const formattedWrites = writes.map((w) => {
       if (w.update) {

@@ -58,6 +58,10 @@ export async function sendFcmNotificationDetailed(
     return { token: payload.token || '', success: false, error: 'EMPTY_TOKEN' };
   }
 
+  if (env.DISABLE_EXTERNAL_FCM === '1' || Boolean(String(env.FIRESTORE_EMULATOR_HOST || '').trim())) {
+    return { token: payload.token, success: true };
+  }
+
   try {
     const accessToken = await getGoogleOAuthToken(env);
     const url = `https://fcm.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/messages:send`;

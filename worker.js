@@ -727,6 +727,9 @@ async function sendFcmNotificationDetailed(env, payload) {
     if (!payload.token || payload.token.trim().length === 0) {
         return { token: payload.token || '', success: false, error: 'EMPTY_TOKEN' };
     }
+    if (env.DISABLE_EXTERNAL_FCM === '1' || Boolean(String(env.FIRESTORE_EMULATOR_HOST || '').trim())) {
+        return { token: payload.token, success: true };
+    }
     try {
         const accessToken = await getGoogleOAuthToken(env);
         const url = `https://fcm.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/messages:send`;
@@ -866,10 +869,18 @@ class FirestoreClient {
     baseUrl;
     constructor(env) {
         this.env = env;
-        this.baseUrl = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents`;
+        const emuHost = String(env.FIRESTORE_EMULATOR_HOST || '').trim();
+        if (emuHost) {
+            const cleanHost = emuHost.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+            this.baseUrl = `http://${cleanHost}/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents`;
+        }
+        else {
+            this.baseUrl = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents`;
+        }
     }
     async fetchAuth(url, init) {
-        const token = await getGoogleOAuthToken(this.env);
+        const isEmulator = Boolean(String(this.env.FIRESTORE_EMULATOR_HOST || '').trim());
+        const token = isEmulator ? 'owner' : await getGoogleOAuthToken(this.env);
         const headers = new Headers(init?.headers);
         headers.set('Authorization', `Bearer ${token}`);
         headers.set('Content-Type', 'application/json');
@@ -954,7 +965,7 @@ class FirestoreClient {
         return fromFirestoreDoc(result);
     }
     async runQuery(collectionId, filters, limit = 100) {
-        const url = `https://firestore.googleapis.com/v1/projects/${this.env.FIREBASE_PROJECT_ID}/databases/(default)/documents:runQuery`;
+        const url = `${this.baseUrl}:runQuery`;
         const structuredQuery = {
             from: [{ collectionId }],
             limit,
@@ -1051,7 +1062,7 @@ class FirestoreClient {
         return Array.from(allResults.values()).slice(0, limit);
     }
     async commitBatchWrites(writes) {
-        const url = `https://firestore.googleapis.com/v1/projects/${this.env.FIREBASE_PROJECT_ID}/databases/(default)/documents:commit`;
+        const url = `${this.baseUrl}:commit`;
         const formattedWrites = writes.map((w) => {
             if (w.update) {
                 const fullDocName = w.update.name.startsWith('projects/')
@@ -1197,9 +1208,13 @@ async function checkUserRevocation(env, uid, authTime) {
         return;
     }
     try {
-        const accessToken = await getGoogleOAuthToken(env);
+        const authEmu = String(env.FIREBASE_AUTH_EMULATOR_HOST || '').trim();
+        const accessToken = authEmu ? 'owner' : await getGoogleOAuthToken(env);
         const projectId = env.FIREBASE_PROJECT_ID;
-        const lookupUrl = `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:lookup`;
+        const authBase = authEmu
+            ? `http://${authEmu.replace(/^https?:\/\//, '').replace(/\/+$/, '')}/identitytoolkit.googleapis.com`
+            : 'https://identitytoolkit.googleapis.com';
+        const lookupUrl = `${authBase}/v1/projects/${encodeURIComponent(projectId)}/accounts:lookup`;
         // Query project-scoped Identity Toolkit REST API using OAuth2 service account token
         const res = await fetch(lookupUrl, {
             method: 'POST',
@@ -1260,7 +1275,9 @@ async function verifyFirebaseIdToken(token, expectedProjectId, env // Optional e
     catch {
         throw new UnauthorizedError('Failed to parse JWT header or payload');
     }
-    if (header.alg !== 'RS256' || !header.kid) {
+    const isEmulatorMode = Boolean(String(env?.FIREBASE_AUTH_EMULATOR_HOST || '').trim());
+    const isEmulatorToken = isEmulatorMode && header.alg === 'none';
+    if (!isEmulatorToken && (header.alg !== 'RS256' || !header.kid)) {
         throw new UnauthorizedError('Invalid JWT header algorithm or missing key ID');
     }
     // Audience & Issuer validation
@@ -1284,18 +1301,20 @@ async function verifyFirebaseIdToken(token, expectedProjectId, env // Optional e
     if (isNaN(iat) || iat > nowSec + 300) {
         throw new UnauthorizedError('Token issued in the future');
     }
-    // Fetch matching Google JWK key
-    const jwks = await getGoogleJwks();
-    const matchingJwk = jwks.find((k) => k.kid === header.kid);
-    if (!matchingJwk) {
-        throw new UnauthorizedError('No matching public key found for token key ID');
-    }
-    const cryptoKey = await getCryptoKey(matchingJwk);
-    const dataToVerify = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
-    const signatureBytes = base64UrlDecode(signatureB64);
-    const isValid = await crypto.subtle.verify({ name: 'RSASSA-PKCS1-v1_5' }, cryptoKey, signatureBytes, dataToVerify);
-    if (!isValid) {
-        throw new UnauthorizedError('Cryptographic signature verification failed');
+    if (!isEmulatorToken) {
+        // Fetch matching Google JWK key
+        const jwks = await getGoogleJwks();
+        const matchingJwk = jwks.find((k) => k.kid === header.kid);
+        if (!matchingJwk) {
+            throw new UnauthorizedError('No matching public key found for token key ID');
+        }
+        const cryptoKey = await getCryptoKey(matchingJwk);
+        const dataToVerify = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+        const signatureBytes = base64UrlDecode(signatureB64);
+        const isValid = await crypto.subtle.verify({ name: 'RSASSA-PKCS1-v1_5' }, cryptoKey, signatureBytes, dataToVerify);
+        if (!isValid) {
+            throw new UnauthorizedError('Cryptographic signature verification failed');
+        }
     }
     // Check token revocation / account disabled (if env provided)
     if (env) {
@@ -7046,7 +7065,7 @@ async function handleAdminUpdateFeatures(request, env, firestore, origin = null)
     }
     const updates = rawFeatures;
     const { features, previousValue, newValue, updatedKeys } = await updateGlobalFeatureOverrides(firestore, updates, admin.uid);
-    await firestore.createDocument('audit_logs', crypto.randomUUID(), {
+    await firestore.createDocument('', 'audit_logs', {
         action: 'GLOBAL_FEATURES_UPDATED',
         operator: admin.uid,
         target: 'system_config/features',
@@ -7054,7 +7073,7 @@ async function handleAdminUpdateFeatures(request, env, firestore, origin = null)
         previousValue,
         newValue,
         createdAt: nowIso(),
-    });
+    }, crypto.randomUUID());
     return jsonResponse({
         success: true,
         features,
@@ -7078,7 +7097,7 @@ async function handleAdminDeleteFeatureOverride(request, featureId, env, firesto
         updatedAt: nowIso(),
         updatedBy: admin.uid,
     });
-    await firestore.createDocument('audit_logs', crypto.randomUUID(), {
+    await firestore.createDocument('', 'audit_logs', {
         action: 'GLOBAL_FEATURE_OVERRIDE_DELETED',
         operator: admin.uid,
         target: 'system_config/features',
@@ -7086,7 +7105,7 @@ async function handleAdminDeleteFeatureOverride(request, featureId, env, firesto
         previousValue,
         newValue: null,
         createdAt: nowIso(),
-    });
+    }, crypto.randomUUID());
     const features = await resolveFeatureRegistry(firestore);
     return jsonResponse({
         success: true,
@@ -7162,7 +7181,7 @@ async function handleAdminUpdateInstituteRestrictions(request, env, firestore, o
         restrictedFeatures: nextRestrictions,
         updatedAt: nowIso(),
     });
-    await firestore.createDocument('audit_logs', crypto.randomUUID(), {
+    await firestore.createDocument('', 'audit_logs', {
         action: 'INSTITUTE_RESTRICTIONS_UPDATED',
         targetInstituteId: instituteId,
         operator: admin.uid,
@@ -7170,7 +7189,7 @@ async function handleAdminUpdateInstituteRestrictions(request, env, firestore, o
         newValue: nextRestrictions,
         restrictedFeatureIds: Object.keys(nextRestrictions),
         createdAt: nowIso(),
-    });
+    }, crypto.randomUUID());
     return jsonResponse({
         success: true,
         instituteId,

@@ -32,6 +32,11 @@ export interface Env {
   SMTP_FROM?: string;
   SMTP_USE_TLS?: boolean | string;
   OTP_HMAC_SECRET?: string;
+
+  // Opt-in local emulator / isolation overrides (never set in production Wrangler)
+  FIRESTORE_EMULATOR_HOST?: string;
+  FIREBASE_AUTH_EMULATOR_HOST?: string;
+  DISABLE_EXTERNAL_FCM?: string;
 }
 
 export type AccessMode = 'full' | 'read_only' | 'locked';

@@ -27,6 +27,19 @@ if (fs.existsSync(devVarsPath)) {
   });
 }
 
+// Merge process-scoped overrides (allows isolated emulator testing without mutating .dev.vars)
+for (const [k, v] of Object.entries(process.env)) {
+  if (v !== undefined) env[k] = v;
+}
+if (env.FIRESTORE_EMULATOR_HOST || env.LOCAL_ISOLATED_AUDIT === '1') {
+  env.DISABLE_EXTERNAL_FCM = '1';
+  env.SMTP_USER = '';
+  env.SMTP_PASS = '';
+  env.RAZORPAY_KEY_ID = '';
+  env.RAZORPAY_KEY_SECRET = '';
+  env.RAZORPAY_WEBHOOK_SECRET = '';
+}
+
 const PORT = Number(process.env.PORT) || 8787;
 
 const server = http.createServer(async (req, res) => {

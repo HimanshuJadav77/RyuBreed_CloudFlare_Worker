@@ -146,9 +146,13 @@ async function checkUserRevocation(env: Env, uid: string, authTime?: number): Pr
   }
 
   try {
-    const accessToken = await getGoogleOAuthToken(env);
+    const authEmu = String(env.FIREBASE_AUTH_EMULATOR_HOST || '').trim();
+    const accessToken = authEmu ? 'owner' : await getGoogleOAuthToken(env);
     const projectId = env.FIREBASE_PROJECT_ID;
-    const lookupUrl = `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:lookup`;
+    const authBase = authEmu
+      ? `http://${authEmu.replace(/^https?:\/\//, '').replace(/\/+$/, '')}/identitytoolkit.googleapis.com`
+      : 'https://identitytoolkit.googleapis.com';
+    const lookupUrl = `${authBase}/v1/projects/${encodeURIComponent(projectId)}/accounts:lookup`;
 
     // Query project-scoped Identity Toolkit REST API using OAuth2 service account token
     const res = await fetch(
@@ -226,7 +230,10 @@ export async function verifyFirebaseIdToken(
     throw new UnauthorizedError('Failed to parse JWT header or payload');
   }
 
-  if (header.alg !== 'RS256' || !header.kid) {
+  const isEmulatorMode = Boolean(String(env?.FIREBASE_AUTH_EMULATOR_HOST || '').trim());
+  const isEmulatorToken = isEmulatorMode && header.alg === 'none';
+
+  if (!isEmulatorToken && (header.alg !== 'RS256' || !header.kid)) {
     throw new UnauthorizedError('Invalid JWT header algorithm or missing key ID');
   }
 
@@ -257,26 +264,28 @@ export async function verifyFirebaseIdToken(
     throw new UnauthorizedError('Token issued in the future');
   }
 
-  // Fetch matching Google JWK key
-  const jwks = await getGoogleJwks();
-  const matchingJwk = jwks.find((k) => k.kid === header.kid);
-  if (!matchingJwk) {
-    throw new UnauthorizedError('No matching public key found for token key ID');
-  }
+  if (!isEmulatorToken) {
+    // Fetch matching Google JWK key
+    const jwks = await getGoogleJwks();
+    const matchingJwk = jwks.find((k) => k.kid === header.kid);
+    if (!matchingJwk) {
+      throw new UnauthorizedError('No matching public key found for token key ID');
+    }
 
-  const cryptoKey = await getCryptoKey(matchingJwk);
-  const dataToVerify = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
-  const signatureBytes = base64UrlDecode(signatureB64);
+    const cryptoKey = await getCryptoKey(matchingJwk);
+    const dataToVerify = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+    const signatureBytes = base64UrlDecode(signatureB64);
 
-  const isValid = await crypto.subtle.verify(
-    { name: 'RSASSA-PKCS1-v1_5' },
-    cryptoKey,
-    signatureBytes,
-    dataToVerify
-  );
+    const isValid = await crypto.subtle.verify(
+      { name: 'RSASSA-PKCS1-v1_5' },
+      cryptoKey,
+      signatureBytes,
+      dataToVerify
+    );
 
-  if (!isValid) {
-    throw new UnauthorizedError('Cryptographic signature verification failed');
+    if (!isValid) {
+      throw new UnauthorizedError('Cryptographic signature verification failed');
+    }
   }
 
   // Check token revocation / account disabled (if env provided)

@@ -545,7 +545,7 @@ export async function handleAdminUpdateFeatures(
   const updates = rawFeatures as Record<string, GlobalFeatureOverride>;
   const { features, previousValue, newValue, updatedKeys } =
     await updateGlobalFeatureOverrides(firestore, updates, admin.uid);
-  await firestore.createDocument('audit_logs', crypto.randomUUID(), {
+  await firestore.createDocument('', 'audit_logs', {
     action: 'GLOBAL_FEATURES_UPDATED',
     operator: admin.uid,
     target: 'system_config/features',
@@ -553,7 +553,7 @@ export async function handleAdminUpdateFeatures(
     previousValue,
     newValue,
     createdAt: nowIso(),
-  });
+  }, crypto.randomUUID());
 
   return jsonResponse(
     {
@@ -595,7 +595,7 @@ export async function handleAdminDeleteFeatureOverride(
     updatedBy: admin.uid,
   });
 
-  await firestore.createDocument('audit_logs', crypto.randomUUID(), {
+  await firestore.createDocument('', 'audit_logs', {
     action: 'GLOBAL_FEATURE_OVERRIDE_DELETED',
     operator: admin.uid,
     target: 'system_config/features',
@@ -603,7 +603,7 @@ export async function handleAdminDeleteFeatureOverride(
     previousValue,
     newValue: null,
     createdAt: nowIso(),
-  });
+  }, crypto.randomUUID());
 
   const features = await resolveFeatureRegistry(firestore);
   return jsonResponse(
@@ -696,7 +696,7 @@ export async function handleAdminUpdateInstituteRestrictions(
     updatedAt: nowIso(),
   });
 
-  await firestore.createDocument('audit_logs', crypto.randomUUID(), {
+  await firestore.createDocument('', 'audit_logs', {
     action: 'INSTITUTE_RESTRICTIONS_UPDATED',
     targetInstituteId: instituteId,
     operator: admin.uid,
@@ -704,7 +704,7 @@ export async function handleAdminUpdateInstituteRestrictions(
     newValue: nextRestrictions,
     restrictedFeatureIds: Object.keys(nextRestrictions),
     createdAt: nowIso(),
-  });
+  }, crypto.randomUUID());
 
   return jsonResponse(
     {
