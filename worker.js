@@ -2473,7 +2473,7 @@ const CANONICAL_FEATURES = [
         feature_id: 'dashboard',
         feature_name: 'Dashboard',
         category: 'core',
-        route_key: '/',
+        route_key: '/dashboard',
         feature_type: 'screen',
         supported_actions: ['view'],
         enabled: true,
