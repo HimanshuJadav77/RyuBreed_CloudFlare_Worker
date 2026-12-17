@@ -245,4 +245,43 @@ test('Phase 3 validation & audit: rejects unknown IDs, invalid versions, unsuppo
   assert.equal(effectiveEntitlements.students.restriction_reason, 'Compliance hold');
   assert.equal(effectiveEntitlements.academics.institute_restricted, false);
   assert.equal(effectiveEntitlements.academics.effective_access, 'locked');
+
+  // 7. Merge mode preserves existing restrictions while toggling individual features
+  const mergeAddRes = await handleAdminUpdateInstituteRestrictions(
+    new Request('https://api.test/admin/institutes/restrictions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Api-Key': 'secret-admin-key' },
+      body: JSON.stringify({
+        instituteId: 'inst-1',
+        merge: true,
+        restrictedFeatures: {
+          batches: { restricted: true, reason: 'Manual lock batches' },
+        },
+      }),
+    }),
+    adminEnv,
+    mockFs
+  );
+  assert.equal(mergeAddRes.status, 200);
+  assert.equal(docs.get('institutes/inst-1').restrictedFeatures.students.restricted, true);
+  assert.equal(docs.get('institutes/inst-1').restrictedFeatures.batches.restricted, true);
+
+  const mergeRestoreRes = await handleAdminUpdateInstituteRestrictions(
+    new Request('https://api.test/admin/institutes/restrictions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Api-Key': 'secret-admin-key' },
+      body: JSON.stringify({
+        instituteId: 'inst-1',
+        merge: true,
+        restrictedFeatures: {
+          students: { restricted: false, reason: 'Re-enabled' },
+        },
+      }),
+    }),
+    adminEnv,
+    mockFs
+  );
+  assert.equal(mergeRestoreRes.status, 200);
+  assert.equal(docs.get('institutes/inst-1').restrictedFeatures.students, undefined);
+  assert.equal(docs.get('institutes/inst-1').restrictedFeatures.batches.restricted, true);
 });

@@ -639,16 +639,38 @@ export async function handleAdminUpdateInstituteRestrictions(
   }
 
   const previousRestrictions = inst.restrictedFeatures || {};
+  const shouldMerge = body.merge === true;
   const nextRestrictions: Record<
     string,
     { restricted: boolean; reason: string; expiresAt?: string; createdBy: string; createdAt: string }
   > = {};
   const now = nowIso();
+
+  if (shouldMerge) {
+    for (const [pk, pv] of Object.entries(previousRestrictions)) {
+      if (pv && typeof pv === 'object' && (pv as Record<string, unknown>).restricted === true) {
+        const prevObj = pv as Record<string, unknown>;
+        nextRestrictions[pk] = {
+          restricted: true,
+          reason: typeof prevObj.reason === 'string' && prevObj.reason.trim()
+            ? prevObj.reason.trim()
+            : 'Restricted by administrator',
+          ...(typeof prevObj.expiresAt === 'string' && prevObj.expiresAt.trim()
+            ? { expiresAt: prevObj.expiresAt.trim() }
+            : {}),
+          createdBy: typeof prevObj.createdBy === 'string' ? prevObj.createdBy : admin.uid,
+          createdAt: typeof prevObj.createdAt === 'string' ? prevObj.createdAt : now,
+        };
+      }
+    }
+  }
+
   for (const [k, v] of Object.entries(rawRestrictions as Record<string, unknown>)) {
     if (!isKnownFeatureId(k)) {
       throw new AppError(`Unknown feature ID in restrictedFeatures: ${k}`, 400, 'INVALID_FEATURE_ID');
     }
     if (v === false || v === null) {
+      delete nextRestrictions[k];
       continue; // Explicitly restored
     }
     if (typeof v === 'string') {
@@ -663,7 +685,10 @@ export async function handleAdminUpdateInstituteRestrictions(
       };
     } else if (v && typeof v === 'object') {
       const obj = v as Record<string, unknown>;
-      if (obj.restricted === false) continue;
+      if (obj.restricted === false) {
+        delete nextRestrictions[k];
+        continue;
+      }
       if (obj.restricted === true) {
         const r = typeof obj.reason === 'string' ? obj.reason.trim() : '';
         if (!r) {
