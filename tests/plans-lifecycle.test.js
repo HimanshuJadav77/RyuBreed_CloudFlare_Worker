@@ -148,19 +148,25 @@ test('Phase 5: existing subscriber planSnapshot preserves purchased entitlements
     },
   });
 
-  // Admin later edits smart199 in catalog to lock homework & raise price
+  // Admin later edits smart199 in catalog to lock homework & reports screen & raise price
   await updateDynamicPlan(
     fs,
     'smart199',
-    { price: 299, featurePermissions: { ...v1Smart.featurePermissions, homework: 'locked' } },
+    {
+      price: 299,
+      screenPermissions: { ...v1Smart.screenPermissions, reports: 'locked' },
+      featurePermissions: { ...v1Smart.featurePermissions, homework: 'locked' },
+    },
     'super-1'
   );
 
   const service = new SubscriptionService(fs, { FIREBASE_PROJECT_ID: 'demo', ENVIRONMENT: 'test' });
   const status = await service.getSubscriptionStatus('inst_snap');
 
-  // Existing subscriber retains purchased v1 snapshot (price 199, homework full)
+  // Existing subscriber retains purchased v1 pricing & feature terms (price 199, homework full)
+  // while live catalog screenPermissions updates take effect immediately.
   assert.equal(status.price, 199);
   assert.equal(status.featurePermissions.homework, 'full');
+  assert.equal(status.screenPermissions.reports, 'locked');
 });
 

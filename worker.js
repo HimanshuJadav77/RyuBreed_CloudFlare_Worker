@@ -4368,15 +4368,17 @@ class SubscriptionService {
             remaining = 0;
         }
         const catalog = await resolvePlanCatalogDoc(this.firestore);
-        // Preserve purchased plan terms/entitlements when an active subscription has a stored snapshot;
-        // otherwise resolve dynamically from the current plan catalog (supporting legacy docs).
+        const catalogPlan = findPlanById(catalog.plans, planId, {
+            allowInactiveOrArchived: true,
+            fallbackFirst: false,
+        });
+        // Preserve purchased plan pricing/quotas/feature terms when an active subscription
+        // has a stored snapshot, while resolving screenPermissions from the live catalog plan
+        // so admin plan screen restrictions take effect for all subscribers on that plan.
         const livePlan = (storedPlanSnapshot && storedPlanSnapshot.id.toLowerCase() === planId.toLowerCase()
             ? storedPlanSnapshot
             : null) ||
-            findPlanById(catalog.plans, planId, {
-                allowInactiveOrArchived: true,
-                fallbackFirst: false,
-            }) ||
+            catalogPlan ||
             storedPlanSnapshot;
         const nowDate = new Date();
         const y = nowDate.getUTCFullYear();
@@ -4392,8 +4394,9 @@ class SubscriptionService {
                 dailyBackupRestoreLimit: livePlan.featurePermissions.cloudSync === 'full' ? -1 : livePlan.quotas.dailyBackupRestoreLimit,
             }
             : { ...RESTRICTED_ENTITLEMENTS.quotas };
-        const baseScreens = isValid && livePlan
-            ? { ...livePlan.screenPermissions }
+        const activeScreenSource = catalogPlan || livePlan;
+        const baseScreens = isValid && activeScreenSource
+            ? { ...activeScreenSource.screenPermissions }
             : { ...RESTRICTED_ENTITLEMENTS.screenPermissions };
         const baseFeatures = isValid && livePlan
             ? { ...livePlan.featurePermissions }
