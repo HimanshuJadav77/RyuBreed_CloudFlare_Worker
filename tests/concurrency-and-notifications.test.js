@@ -439,7 +439,7 @@ test('Scheduled Cron: processDueAnnouncements is idempotent - duplicate executio
     endAt: new Date(Date.now() + 86400000 * 30).toISOString(),
   });
   
-  const { saveAnnouncement, processDueAnnouncements } = await import('../worker.js');
+  const { saveAnnouncement, processDueAnnouncements, processAnnouncementPushBatch } = await import('../worker.js');
   const mockEnv = { FIREBASE_PROJECT_ID: 'test-project' };
   
   let fcmCallCount = 0;
@@ -448,7 +448,7 @@ test('Scheduled Cron: processDueAnnouncements is idempotent - duplicate executio
     return true;
   };
   
-  // Create a published announcement with FCM
+  // Create a published announcement with FCM - saveAnnouncement WITHOUT send deps to only enqueue
   const announcement = await saveAnnouncement(
     mockDb,
     {
@@ -460,12 +460,21 @@ test('Scheduled Cron: processDueAnnouncements is idempotent - duplicate executio
       deliveryChannel: 'both',
     },
     'admin_1',
-    mockEnv,
-    { send }
+    mockEnv
   );
-  
+
+  assert.equal(announcement.pushStatus, 'queued');
+
+  // Drain queue completely
+  let guard = 0;
+  let processResult;
+  do {
+    guard++;
+    processResult = await processAnnouncementPushBatch(mockEnv, mockDb, announcement.id, { send });
+  } while (processResult.queue && !processResult.queue.done && guard < 20);
+
   const initialFcmCalls = fcmCallCount;
-  assert.ok(initialFcmCalls > 0, 'FCM should be sent on save');
+  assert.ok(initialFcmCalls > 0, 'FCM should be sent on queue processing');
   
   // First cron execution - should NOT re-send already sent announcement
   const cronResult1 = await processDueAnnouncements(mockEnv, mockDb, { send });
@@ -535,7 +544,7 @@ test('Scheduled Cron: Announcement processing lock prevents concurrent duplicate
     endAt: new Date(Date.now() + 86400000 * 30).toISOString(),
   });
   
-  const { saveAnnouncement, processDueAnnouncements } = await import('../worker.js');
+  const { saveAnnouncement, processDueAnnouncements, processAnnouncementPushBatch } = await import('../worker.js');
   const mockEnv = { FIREBASE_PROJECT_ID: 'test-project' };
   
   let sendCallCount = 0;
@@ -546,7 +555,7 @@ test('Scheduled Cron: Announcement processing lock prevents concurrent duplicate
     return true;
   };
   
-  // Create announcement with FCM
+  // Create announcement with FCM - saveAnnouncement WITHOUT send deps to only enqueue
   const announcement = await saveAnnouncement(
     mockDb,
     {
@@ -558,11 +567,19 @@ test('Scheduled Cron: Announcement processing lock prevents concurrent duplicate
       deliveryChannel: 'both',
     },
     'admin_1',
-    mockEnv,
-    { send }
+    mockEnv
   );
   
-  // Reset counter after save (first push happens during saveAnnouncement)
+  assert.equal(announcement.pushStatus, 'queued');
+
+  // Drain queue completely
+  let guard = 0;
+  let processResult;
+  do {
+    guard++;
+    processResult = await processAnnouncementPushBatch(mockEnv, mockDb, announcement.id, { send });
+  } while (processResult.queue && !processResult.queue.done && guard < 20);
+
   sendCallCount = 0;
   
   // Try to process announcement twice concurrently via cron

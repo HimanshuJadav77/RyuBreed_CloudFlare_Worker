@@ -149,7 +149,7 @@ test('Announcements: resolveMatchedInstitutesPaginated handles all target type w
 test('Announcements: Queue-based FCM delivers to >500 recipients across bounded batches without truncation', async () => {
   const fs = new PaginationMockFirestore();
 
-  // Create 55 institutes (exceeds one batch of 20) plus 600 institutes with subscriptions
+  // Create 55 institutes (exceeds one batch of 10)
   for (let i = 1; i <= 55; i++) {
     fs.docs.set(`institutes/inst_q_${i}`, {
       instituteId: `inst_q_${i}`,
@@ -177,6 +177,7 @@ test('Announcements: Queue-based FCM delivers to >500 recipients across bounded 
 
   const { saveAnnouncement, processAnnouncementPushBatch, getAnnouncementQueueStatus } = await import('../worker.js');
 
+  // saveAnnouncement only enqueues the job; pushStatus will be 'queued'
   const announcement = await saveAnnouncement(
     fs,
     {
@@ -189,19 +190,19 @@ test('Announcements: Queue-based FCM delivers to >500 recipients across bounded 
     },
     'admin_1',
     mockEnv,
-    { send, batchSize: 15 }
+    { send, batchSize: 10 }
   );
 
   assert.equal(announcement.priority, 'high');
   assert.equal(announcement.pushStatus, 'queued');
   assert.equal(announcement.pushRecipients, 55);
-  assert.ok(sentTokens.length > 0 && sentTokens.length <= 15);
+  // No tokens sent yet - saveAnnouncement only enqueues
 
   let guard = 0;
   let status = await getAnnouncementQueueStatus(fs, announcement.id);
-  while (status && !status.done && guard < 20) {
+  while (status && !status.done && guard < 100) {
     guard++;
-    const step = await processAnnouncementPushBatch(mockEnv, fs, announcement.id, { send, batchSize: 15 });
+    const step = await processAnnouncementPushBatch(mockEnv, fs, announcement.id, { send, batchSize: 10 });
     status = step.queue;
   }
 

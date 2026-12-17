@@ -298,6 +298,8 @@ test('Dynamic Notifications: plan/trial/active/expired targeting, audience previ
 });
 
 test('Push notifications: expiring_soon audience, real FCM dispatch, and scheduled cron delivery', async () => {
+  const { saveAnnouncement, processAnnouncementPushBatch, listActiveAnnouncementsForInstitute, previewAnnouncementAudience } = await import('../worker.js');
+
   const soon = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString();
   const later = new Date(Date.now() + 20 * 24 * 60 * 60 * 1000).toISOString();
   const fs = createMockFs({
@@ -370,10 +372,11 @@ test('Push notifications: expiring_soon audience, real FCM dispatch, and schedul
   const sentPayloads = [];
   const send = async (_env, payload) => {
     sentPayloads.push(payload);
-    return true;
+    return { token: payload.token, success: true };
   };
   const mockEnv = { FIREBASE_PROJECT_ID: 'test-project-id' };
 
+  // saveAnnouncement enqueues the job; need to process queue to send
   const pushed = await saveAnnouncement(
     fs,
     {
@@ -389,13 +392,24 @@ test('Push notifications: expiring_soon audience, real FCM dispatch, and schedul
     { send }
   );
 
-  assert.equal(pushed.pushStatus, 'sent');
+  assert.equal(pushed.pushStatus, 'queued');
   assert.equal(pushed.pushRecipients, 1);
-  assert.equal(pushed.pushDeviceCount, 2);
-  assert.equal(pushed.pushDelivered, 2);
+
+  // Drain the queue completely
+  let guard = 0;
+  let processResult;
+  do {
+    guard++;
+    processResult = await processAnnouncementPushBatch(mockEnv, fs, pushed.id, { send });
+  } while (processResult.queue && !processResult.queue.done && guard < 20);
+
+  assert.equal(processResult.announcement.pushStatus, 'sent');
+  assert.equal(processResult.announcement.pushDeviceCount, 2);
+  assert.equal(processResult.announcement.pushDelivered, 2);
   assert.equal(sentPayloads.length, 2);
   assert.equal(sentPayloads[0].channelId, 'subscription_alerts');
   assert.equal(sentPayloads[0].data.announcementId, pushed.id);
+  assert.ok(sentPayloads[0].data.instituteId === 'inst_soon');
 
   const auditRows = await fs.runQuery('subscription_audit_logs');
   assert.equal(auditRows.some((a) => a.action === 'ANNOUNCEMENT_PUSH_SENT'), true);
@@ -415,7 +429,16 @@ test('Push notifications: expiring_soon audience, real FCM dispatch, and schedul
     mockEnv,
     { send }
   );
-  assert.equal(fcmOnly.pushStatus, 'sent');
+  assert.equal(fcmOnly.pushStatus, 'queued');
+
+  guard = 0;
+  let fcmProcess;
+  do {
+    guard++;
+    fcmProcess = await processAnnouncementPushBatch(mockEnv, fs, fcmOnly.id, { send });
+  } while (fcmProcess.queue && !fcmProcess.queue.done && guard < 20);
+
+  assert.equal(fcmProcess.announcement.pushStatus, 'sent');
   const inAppFeed = await listActiveAnnouncementsForInstitute(fs, 'inst_soon');
   assert.equal(inAppFeed.some((a) => a.id === fcmOnly.id), false);
 
