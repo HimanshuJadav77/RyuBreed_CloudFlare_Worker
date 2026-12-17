@@ -134,6 +134,7 @@ interface InstituteTargetContext {
 
 interface MatchedInstitute extends InstituteTargetContext {
   name: string;
+  preloadedTokens?: string[];
 }
 
 function resolveInstituteTargetContext(
@@ -761,6 +762,38 @@ async function dispatchAnnouncementPush(
   const tokenGroups = await Promise.all(
     recipientBatch.map(async (ctx) => resolveInstituteFcmTokens(firestore, ctx, tokenOptions))
   );
+
+  // When bulk preloading skipped per-institute fallback, check settings/fcm for any
+  // matched institute that had no token on the institute/user/fcm_tokens docs.
+  if (tokenOptions.skipPerInstituteFallback) {
+    const missingIndices: number[] = [];
+    for (let i = 0; i < recipientBatch.length; i++) {
+      if (tokenGroups[i].length === 0) missingIndices.push(i);
+    }
+    const cappedMissing = missingIndices.slice(0, 25);
+    if (cappedMissing.length > 0) {
+      await Promise.all(
+        cappedMissing.map(async (idx) => {
+          const ctx = recipientBatch[idx];
+          const [settingsFcm, settingsNotif] = await Promise.all([
+            firestore
+              .getDocument<Record<string, unknown>>(`institutes/${ctx.instituteId}/settings/fcm`)
+              .catch(() => null),
+            firestore
+              .getDocument<Record<string, unknown>>(`institutes/${ctx.instituteId}/settings/notifications`)
+              .catch(() => null),
+          ]);
+          const fallbackSet = new Set<string>();
+          collectTokens(settingsFcm, fallbackSet);
+          collectTokens(settingsNotif, fallbackSet);
+          if (fallbackSet.size > 0) {
+            tokenGroups[idx] = Array.from(fallbackSet);
+          }
+        })
+      );
+    }
+  }
+
   const tokens = Array.from(new Set(tokenGroups.flat()));
 
   let result: AnnouncementPushResult;

@@ -2960,22 +2960,28 @@ const ESSENTIAL_MAINTENANCE_ROUTES = ['/profile', '/subscription', '/settings'];
 const REGISTERED_APP_CONFIG_KEYS = new Set([
     'minimumSupportedAppVersion',
     'latestRecommendedAppVersion',
+    'forceUpdate',
     'maintenanceMode',
     'maintenanceMessage',
     'supportEmail',
     'supportPhone',
+    'supportWhatsapp',
     'helpUrl',
     'defaultDailyBackupLimit',
+    'backupRetentionDays',
 ]);
 const DEFAULT_APP_CONFIG = {
     minimumSupportedAppVersion: '1.0.0',
     latestRecommendedAppVersion: '1.0.0',
+    forceUpdate: false,
     maintenanceMode: false,
     maintenanceMessage: '',
     supportEmail: '',
     supportPhone: '',
+    supportWhatsapp: '',
     helpUrl: '',
     defaultDailyBackupLimit: DEFAULT_DAILY_BACKUP_RESTORE_LIMIT,
+    backupRetentionDays: 90,
     essentialMaintenanceRoutes: ESSENTIAL_MAINTENANCE_ROUTES,
 };
 function isValidHttpUrl(val) {
@@ -3001,16 +3007,23 @@ async function resolveAppConfig(firestore) {
             latestRecommendedAppVersion: typeof doc.latestRecommendedAppVersion === 'string' && isValidSemver(doc.latestRecommendedAppVersion)
                 ? doc.latestRecommendedAppVersion
                 : DEFAULT_APP_CONFIG.latestRecommendedAppVersion,
+            forceUpdate: doc.forceUpdate === true,
             maintenanceMode: doc.maintenanceMode === true,
             maintenanceMessage: typeof doc.maintenanceMessage === 'string' ? doc.maintenanceMessage : '',
             supportEmail: typeof doc.supportEmail === 'string' ? doc.supportEmail : '',
             supportPhone: typeof doc.supportPhone === 'string' ? doc.supportPhone : '',
+            supportWhatsapp: typeof doc.supportWhatsapp === 'string' ? doc.supportWhatsapp : '',
             helpUrl: typeof doc.helpUrl === 'string' ? doc.helpUrl : '',
             defaultDailyBackupLimit: typeof doc.defaultDailyBackupLimit === 'number' &&
                 doc.defaultDailyBackupLimit >= 0 &&
                 doc.defaultDailyBackupLimit <= 100
                 ? Math.floor(doc.defaultDailyBackupLimit)
                 : DEFAULT_APP_CONFIG.defaultDailyBackupLimit,
+            backupRetentionDays: typeof doc.backupRetentionDays === 'number' &&
+                doc.backupRetentionDays >= 7 &&
+                doc.backupRetentionDays <= 3650
+                ? Math.floor(doc.backupRetentionDays)
+                : DEFAULT_APP_CONFIG.backupRetentionDays,
             essentialMaintenanceRoutes: ESSENTIAL_MAINTENANCE_ROUTES,
             updatedAt: doc.updatedAt,
             updatedBy: doc.updatedBy,
@@ -3068,6 +3081,18 @@ async function updateAppConfig(firestore, patch, adminUid) {
         }
         next.supportPhone = patch.supportPhone.trim();
     }
+    if (patch.supportWhatsapp !== undefined) {
+        if (typeof patch.supportWhatsapp !== 'string' || patch.supportWhatsapp.length > 30) {
+            throw new AppError('supportWhatsapp must be a string up to 30 characters', 400, 'INVALID_INPUT');
+        }
+        next.supportWhatsapp = patch.supportWhatsapp.trim();
+    }
+    if (patch.forceUpdate !== undefined) {
+        if (typeof patch.forceUpdate !== 'boolean') {
+            throw new AppError('forceUpdate must be a boolean', 400, 'INVALID_INPUT');
+        }
+        next.forceUpdate = patch.forceUpdate;
+    }
     if (patch.helpUrl !== undefined) {
         if (typeof patch.helpUrl !== 'string') {
             throw new AppError('helpUrl must be a string', 400, 'INVALID_INPUT');
@@ -3084,6 +3109,13 @@ async function updateAppConfig(firestore, patch, adminUid) {
             throw new AppError('defaultDailyBackupLimit must be an integer between 0 and 100', 400, 'INVALID_QUOTA');
         }
         next.defaultDailyBackupLimit = num;
+    }
+    if (patch.backupRetentionDays !== undefined) {
+        const days = Number(patch.backupRetentionDays);
+        if (!Number.isInteger(days) || days < 7 || days > 3650) {
+            throw new AppError('backupRetentionDays must be an integer between 7 and 3650', 400, 'INVALID_QUOTA');
+        }
+        next.backupRetentionDays = days;
     }
     const now = nowIso();
     next.updatedAt = now;
@@ -3631,6 +3663,35 @@ async function dispatchAnnouncementPush(env, firestore, announcement, deps = {})
         };
     }
     const tokenGroups = await Promise.all(recipientBatch.map(async (ctx) => resolveInstituteFcmTokens(firestore, ctx, tokenOptions)));
+    // When bulk preloading skipped per-institute fallback, check settings/fcm for any
+    // matched institute that had no token on the institute/user/fcm_tokens docs.
+    if (tokenOptions.skipPerInstituteFallback) {
+        const missingIndices = [];
+        for (let i = 0; i < recipientBatch.length; i++) {
+            if (tokenGroups[i].length === 0)
+                missingIndices.push(i);
+        }
+        const cappedMissing = missingIndices.slice(0, 25);
+        if (cappedMissing.length > 0) {
+            await Promise.all(cappedMissing.map(async (idx) => {
+                const ctx = recipientBatch[idx];
+                const [settingsFcm, settingsNotif] = await Promise.all([
+                    firestore
+                        .getDocument(`institutes/${ctx.instituteId}/settings/fcm`)
+                        .catch(() => null),
+                    firestore
+                        .getDocument(`institutes/${ctx.instituteId}/settings/notifications`)
+                        .catch(() => null),
+                ]);
+                const fallbackSet = new Set();
+                collectTokens(settingsFcm, fallbackSet);
+                collectTokens(settingsNotif, fallbackSet);
+                if (fallbackSet.size > 0) {
+                    tokenGroups[idx] = Array.from(fallbackSet);
+                }
+            }));
+        }
+    }
     const tokens = Array.from(new Set(tokenGroups.flat()));
     let result;
     if (matched.length === 0) {

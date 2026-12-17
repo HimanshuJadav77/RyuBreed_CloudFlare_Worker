@@ -7,12 +7,15 @@ import { isValidSemver } from './feature-registry';
 export interface AppConfigDoc {
   minimumSupportedAppVersion: string;
   latestRecommendedAppVersion: string;
+  forceUpdate: boolean;
   maintenanceMode: boolean;
   maintenanceMessage: string;
   supportEmail: string;
   supportPhone: string;
+  supportWhatsapp: string;
   helpUrl: string;
   defaultDailyBackupLimit: number;
+  backupRetentionDays: number;
   essentialMaintenanceRoutes: readonly string[];
   updatedAt?: string;
   updatedBy?: string;
@@ -23,23 +26,29 @@ export const ESSENTIAL_MAINTENANCE_ROUTES = ['/profile', '/subscription', '/sett
 export const REGISTERED_APP_CONFIG_KEYS = new Set([
   'minimumSupportedAppVersion',
   'latestRecommendedAppVersion',
+  'forceUpdate',
   'maintenanceMode',
   'maintenanceMessage',
   'supportEmail',
   'supportPhone',
+  'supportWhatsapp',
   'helpUrl',
   'defaultDailyBackupLimit',
+  'backupRetentionDays',
 ]);
 
 export const DEFAULT_APP_CONFIG: AppConfigDoc = {
   minimumSupportedAppVersion: '1.0.0',
   latestRecommendedAppVersion: '1.0.0',
+  forceUpdate: false,
   maintenanceMode: false,
   maintenanceMessage: '',
   supportEmail: '',
   supportPhone: '',
+  supportWhatsapp: '',
   helpUrl: '',
   defaultDailyBackupLimit: DEFAULT_DAILY_BACKUP_RESTORE_LIMIT,
+  backupRetentionDays: 90,
   essentialMaintenanceRoutes: ESSENTIAL_MAINTENANCE_ROUTES,
 };
 
@@ -66,10 +75,12 @@ export async function resolveAppConfig(firestore?: FirestoreClient): Promise<App
         typeof doc.latestRecommendedAppVersion === 'string' && isValidSemver(doc.latestRecommendedAppVersion)
           ? doc.latestRecommendedAppVersion
           : DEFAULT_APP_CONFIG.latestRecommendedAppVersion,
+      forceUpdate: doc.forceUpdate === true,
       maintenanceMode: doc.maintenanceMode === true,
       maintenanceMessage: typeof doc.maintenanceMessage === 'string' ? doc.maintenanceMessage : '',
       supportEmail: typeof doc.supportEmail === 'string' ? doc.supportEmail : '',
       supportPhone: typeof doc.supportPhone === 'string' ? doc.supportPhone : '',
+      supportWhatsapp: typeof doc.supportWhatsapp === 'string' ? doc.supportWhatsapp : '',
       helpUrl: typeof doc.helpUrl === 'string' ? doc.helpUrl : '',
       defaultDailyBackupLimit:
         typeof doc.defaultDailyBackupLimit === 'number' &&
@@ -77,6 +88,12 @@ export async function resolveAppConfig(firestore?: FirestoreClient): Promise<App
         doc.defaultDailyBackupLimit <= 100
           ? Math.floor(doc.defaultDailyBackupLimit)
           : DEFAULT_APP_CONFIG.defaultDailyBackupLimit,
+      backupRetentionDays:
+        typeof doc.backupRetentionDays === 'number' &&
+        doc.backupRetentionDays >= 7 &&
+        doc.backupRetentionDays <= 3650
+          ? Math.floor(doc.backupRetentionDays)
+          : DEFAULT_APP_CONFIG.backupRetentionDays,
       essentialMaintenanceRoutes: ESSENTIAL_MAINTENANCE_ROUTES,
       updatedAt: doc.updatedAt,
       updatedBy: doc.updatedBy,
@@ -146,6 +163,20 @@ export async function updateAppConfig(
     next.supportPhone = patch.supportPhone.trim();
   }
 
+  if (patch.supportWhatsapp !== undefined) {
+    if (typeof patch.supportWhatsapp !== 'string' || patch.supportWhatsapp.length > 30) {
+      throw new AppError('supportWhatsapp must be a string up to 30 characters', 400, 'INVALID_INPUT');
+    }
+    next.supportWhatsapp = patch.supportWhatsapp.trim();
+  }
+
+  if (patch.forceUpdate !== undefined) {
+    if (typeof patch.forceUpdate !== 'boolean') {
+      throw new AppError('forceUpdate must be a boolean', 400, 'INVALID_INPUT');
+    }
+    next.forceUpdate = patch.forceUpdate;
+  }
+
   if (patch.helpUrl !== undefined) {
     if (typeof patch.helpUrl !== 'string') {
       throw new AppError('helpUrl must be a string', 400, 'INVALID_INPUT');
@@ -163,6 +194,14 @@ export async function updateAppConfig(
       throw new AppError('defaultDailyBackupLimit must be an integer between 0 and 100', 400, 'INVALID_QUOTA');
     }
     next.defaultDailyBackupLimit = num;
+  }
+
+  if (patch.backupRetentionDays !== undefined) {
+    const days = Number(patch.backupRetentionDays);
+    if (!Number.isInteger(days) || days < 7 || days > 3650) {
+      throw new AppError('backupRetentionDays must be an integer between 7 and 3650', 400, 'INVALID_QUOTA');
+    }
+    next.backupRetentionDays = days;
   }
 
   const now = nowIso();
