@@ -210,6 +210,81 @@ test('Announcements: Queue-based FCM delivers to >500 recipients across bounded 
   assert.equal(status.status, 'sent');
   assert.equal(status.delivered, 55);
   assert.equal(new Set(sentTokens).size, 55);
+  assert.ok(guard <= 7, `Expected <= 7 batches for 55 tokens @ batchSize 10, got ${guard}`);
+});
+
+test('Announcements: processAnnouncementPushBatch drains stranded pendingTokens cleanly in bounded batch', async () => {
+  const fs = new PaginationMockFirestore({
+    'system_announcements/ann_stranded': {
+      id: 'ann_stranded',
+      title: 'Stranded Queue Test',
+      message: 'Drains legacy pendingTokens',
+      type: 'announcement',
+      priority: 'high',
+      targetType: 'all',
+      targetInstituteIds: [],
+      targetPlanIds: [],
+      status: 'published',
+      isActive: true,
+      dismissible: true,
+      startsAt: null,
+      endsAt: null,
+      deliveryChannel: 'both',
+      expiringWithinDays: 7,
+      createdBy: 'admin_1',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      pushStatus: 'queued',
+      pushRecipients: 17,
+      pushDeviceCount: 7,
+      pushDelivered: 0,
+      pushFailed: 0,
+    },
+    'announcement_push_queue/ann_stranded': {
+      announcementId: 'ann_stranded',
+      status: 'queued',
+      payload: {
+        title: 'Stranded Queue Test',
+        body: 'Drains legacy pendingTokens',
+        data: { announcementId: 'ann_stranded', type: 'announcement' },
+      },
+      pendingInstitutes: [],
+      pendingTokens: ['tok_1', 'tok_2', 'tok_3', 'tok_4', 'tok_5', 'tok_6', 'tok_7'],
+      retryTokens: [],
+      seenTokenHashes: [],
+      totalRecipients: 17,
+      resolvedInstitutes: 17,
+      totalDevices: 7,
+      delivered: 0,
+      failed: 0,
+      attempts: 0,
+      maxAttempts: 3,
+      lastError: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedAt: null,
+    },
+  });
+
+  const sent = [];
+  const send = async (_env, payload) => {
+    sent.push(payload.token);
+    return { token: payload.token, success: true };
+  };
+  const { processAnnouncementPushBatch } = await import('../worker.js');
+  const res = await processAnnouncementPushBatch(
+    { FIREBASE_PROJECT_ID: 'test-project-id' },
+    fs,
+    'ann_stranded',
+    { send, batchSize: 20 }
+  );
+
+  assert.equal(res.queue.done, true);
+  assert.equal(res.queue.remainingTokens, 0);
+  assert.equal(res.queue.delivered, 7);
+  assert.equal(res.announcement.pushStatus, 'sent');
+  assert.equal(res.announcement.pushDelivered, 7);
+  assert.equal(sent.length, 7);
 });
 
 test('Announcements: Pagination supports >500 institutes cleanly via saveAnnouncement', async () => {

@@ -454,7 +454,7 @@ async function parseJsonBody(request, maxBytes = 1024 * 1024 // 1MB default
 const DEFAULT_LIMITS = {
     public: { maxRequests: 100, windowMs: 60 * 1000, keyPrefix: 'rl:pub:' }, // 100/min for public endpoints
     subscription: { maxRequests: 60, windowMs: 60 * 1000, keyPrefix: 'rl:sub:' }, // 60/min for subscription
-    admin: { maxRequests: 30, windowMs: 60 * 1000, keyPrefix: 'rl:admin:' }, // 30/min for admin
+    admin: { maxRequests: 1000, windowMs: 60 * 1000, keyPrefix: 'rl:admin:' }, // 1000/min for admin (high volume for push queue)
     auth: { maxRequests: 10, windowMs: 60 * 1000, keyPrefix: 'rl:auth:' }, // 10/min for auth endpoints
     otp: { maxRequests: 5, windowMs: 15 * 60 * 1000, keyPrefix: 'rl:otp:' }, // 5 per 15 min for OTP endpoints
 };
@@ -3201,8 +3201,8 @@ const VALID_TARGET_TYPES = new Set([
 ]);
 const VALID_DELIVERY_CHANNELS = new Set(['in_app', 'fcm', 'both']);
 const DEFAULT_EXPIRING_WITHIN_DAYS = 7;
-const PUSH_BATCH_SIZE = 10;
-const MAX_SUBREQUESTS_PER_BATCH = 32;
+const PUSH_BATCH_SIZE = 20;
+const MAX_SUBREQUESTS_PER_BATCH = 36;
 const MAX_QUEUE_RETRY_ROUNDS = 3;
 function sanitizeText(raw) {
     return raw.replace(/[<>]/g, '').trim();
@@ -3668,6 +3668,17 @@ async function resolveMatchedInstitutesPaginated(firestore, targetType, targetIn
         hasMore: endIndex < institutes.length,
     };
 }
+function normalizeQueuedToken(entry) {
+    if (typeof entry === 'string') {
+        return { token: entry.trim() };
+    }
+    return {
+        token: String(entry?.token || '').trim(),
+        instituteId: typeof entry?.instituteId === 'string' && entry.instituteId.trim()
+            ? entry.instituteId.trim()
+            : undefined,
+    };
+}
 const PROCESSING_LOCK_TTL_MS = 5 * 60 * 1000; // 5 minutes
 function tokenFingerprint(token) {
     let h1 = 0x811c9dc5;
@@ -3832,28 +3843,30 @@ async function resolveItemTokensForQueue(firestore, item) {
         if (typeof t === 'string' && t.trim())
             tokens.add(t.trim());
     }
-    // Always check settings/fcm so multi-device tokens (fcmTokens) stored only in settings/fcm are included.
+    // Check settings/fcm once so multi-device tokens (fcmTokens) stored only in settings/fcm are included.
     readsUsed++;
     const settingsFcm = await firestore
         .getDocument(`institutes/${item.instituteId}/settings/fcm`)
         .catch(() => null);
     collectTokens(settingsFcm, tokens);
-    if (tokens.size === 0) {
-        readsUsed++;
-        const [settingsNotif, denormDoc] = await Promise.all([
-            firestore
-                .getDocument(`institutes/${item.instituteId}/settings/notifications`)
-                .catch(() => null),
-            firestore
-                .getDocument(`institutes/${item.instituteId}/fcm_tokens`)
-                .catch(() => null),
-        ]);
-        readsUsed++;
-        collectTokens(settingsNotif, tokens);
-        if (Array.isArray(denormDoc?.tokens)) {
-            for (const t of denormDoc.tokens) {
-                if (typeof t === 'string' && t.trim())
-                    tokens.add(t.trim());
+    if ((item.preloadedTokens?.length || 0) === 0) {
+        if (tokens.size === 0) {
+            readsUsed++;
+            const [settingsNotif, denormDoc] = await Promise.all([
+                firestore
+                    .getDocument(`institutes/${item.instituteId}/settings/notifications`)
+                    .catch(() => null),
+                firestore
+                    .getDocument(`institutes/${item.instituteId}/fcm_tokens`)
+                    .catch(() => null),
+            ]);
+            readsUsed++;
+            collectTokens(settingsNotif, tokens);
+            if (Array.isArray(denormDoc?.tokens)) {
+                for (const t of denormDoc.tokens) {
+                    if (typeof t === 'string' && t.trim())
+                        tokens.add(t.trim());
+                }
             }
         }
         if (item.ownerUid) {
@@ -3863,13 +3876,6 @@ async function resolveItemTokensForQueue(firestore, item) {
                 .catch(() => null);
             collectTokens(userDoc, tokens);
         }
-    }
-    else if (item.ownerUid) {
-        readsUsed++;
-        const userDoc = await firestore
-            .getDocument(`users/${item.ownerUid}`)
-            .catch(() => null);
-        collectTokens(userDoc, tokens);
     }
     return { tokens: Array.from(tokens), readsUsed };
 }
@@ -3962,43 +3968,58 @@ async function processAnnouncementPushBatch(env, firestore, announcementId, deps
         const tokenBatchLimit = Math.max(1, Math.min(deps.batchSize ?? PUSH_BATCH_SIZE, PUSH_BATCH_SIZE));
         let subrequestsRemaining = deps.send ? tokenBatchLimit * 4 : MAX_SUBREQUESTS_PER_BATCH;
         const seenSet = new Set(job.seenTokenHashes);
-        // 1. Resolve tokens from pending institutes up to safe subrequest budget
-        while (job.pendingTokens.length < tokenBatchLimit &&
-            job.pendingInstitutes.length > 0 &&
-            subrequestsRemaining > 6) {
-            const nextInst = job.pendingInstitutes.shift();
-            const { tokens: resolved, readsUsed } = await resolveItemTokensForQueue(firestore, nextInst);
-            subrequestsRemaining -= Math.max(1, readsUsed);
-            job.resolvedInstitutes = (job.resolvedInstitutes || 0) + 1;
-            for (const token of resolved) {
-                const clean = token.trim();
-                if (!clean)
-                    continue;
-                const fp = tokenFingerprint(clean);
-                if (seenSet.has(fp))
-                    continue;
-                seenSet.add(fp);
-                job.seenTokenHashes.push(fp);
-                job.pendingTokens.push(clean);
-                job.totalDevices = (job.totalDevices || 0) + 1;
-            }
-        }
-        // 2. Dispatch FCM messages per-institute (one institute at a time) with correct instituteId in payload
-        // This ensures Flutter can properly scope notifications to the right institute
-        const sendAllowance = Math.max(1, Math.min(tokenBatchLimit, Math.max(1, subrequestsRemaining - 3)));
         let tokensSentThisBatch = 0;
-        // First, try to resolve and send for pending institutes (one institute at a time)
-        while (tokensSentThisBatch < sendAllowance &&
-            job.pendingInstitutes.length > 0 &&
-            subrequestsRemaining > 6) {
+        const sendGroupedEntries = async (entries, allowRetryRequeue) => {
+            if (entries.length === 0)
+                return;
+            const byInst = new Map();
+            for (const entry of entries) {
+                if (!entry.token)
+                    continue;
+                const key = entry.instituteId || '';
+                const list = byInst.get(key) || [];
+                list.push(entry.token);
+                byInst.set(key, list);
+            }
+            for (const [instKey, instTokens] of byInst.entries()) {
+                const instPayload = instKey
+                    ? buildAnnouncementPushPayload(announcement, instKey)
+                    : job.payload;
+                const sendResults = await sendTokenBatchWithDetails(env, instTokens, instPayload, deps);
+                for (const r of sendResults) {
+                    if (r.success) {
+                        job.delivered += 1;
+                    }
+                    else if (r.retryable &&
+                        !r.permanentFailure &&
+                        allowRetryRequeue) {
+                        job.retryTokens.push(instKey ? { token: r.token, instituteId: instKey } : r.token);
+                    }
+                    else {
+                        job.failed += 1;
+                    }
+                }
+                tokensSentThisBatch += instTokens.length;
+                subrequestsRemaining -= instTokens.length;
+            }
+        };
+        // 1. Always drain previously queued pendingTokens first so no resolved tokens ever stay stranded
+        if (job.pendingTokens.length > 0 && tokensSentThisBatch < tokenBatchLimit && subrequestsRemaining > 0) {
+            const drainCount = Math.min(job.pendingTokens.length, tokenBatchLimit - tokensSentThisBatch, Math.max(1, subrequestsRemaining));
+            const batchEntries = job.pendingTokens.splice(0, drainCount).map(normalizeQueuedToken);
+            await sendGroupedEntries(batchEntries, true);
+        }
+        // 2. Resolve and immediately send pendingInstitutes within this batch's subrequest budget
+        while (job.pendingInstitutes.length > 0 &&
+            tokensSentThisBatch < tokenBatchLimit &&
+            subrequestsRemaining >= 2) {
             const nextInst = job.pendingInstitutes.shift();
             const { tokens: resolved, readsUsed } = await resolveItemTokensForQueue(firestore, nextInst);
             subrequestsRemaining -= Math.max(1, readsUsed);
             job.resolvedInstitutes = (job.resolvedInstitutes || 0) + 1;
             if (resolved.length === 0) {
-                continue; // No tokens for this institute, skip
+                continue;
             }
-            // Filter out already-seen tokens
             const newTokens = [];
             for (const token of resolved) {
                 const clean = token.trim();
@@ -4014,57 +4035,27 @@ async function processAnnouncementPushBatch(env, firestore, announcementId, deps
             }
             if (newTokens.length === 0)
                 continue;
-            // Send tokens for this specific institute with its instituteId in payload
-            const payloadWithInstId = buildAnnouncementPushPayload(announcement, nextInst.instituteId);
-            const sendCount = Math.min(newTokens.length, sendAllowance - tokensSentThisBatch);
-            const tokensToSend = newTokens.slice(0, sendCount);
-            if (tokensToSend.length > 0) {
-                const sendResults = await sendTokenBatchWithDetails(env, tokensToSend, payloadWithInstId, deps);
-                for (const r of sendResults) {
-                    if (r.success) {
-                        job.delivered += 1;
-                    }
-                    else if (r.retryable &&
-                        !r.permanentFailure &&
-                        (job.attempts < (job.maxAttempts || MAX_QUEUE_RETRY_ROUNDS))) {
-                        job.retryTokens.push(r.token);
-                    }
-                    else {
-                        job.failed += 1;
-                    }
-                }
-                tokensSentThisBatch += tokensToSend.length;
+            const allowedNow = Math.max(0, Math.min(newTokens.length, tokenBatchLimit - tokensSentThisBatch, subrequestsRemaining));
+            const tokensToSend = newTokens.slice(0, allowedNow);
+            const overflowTokens = newTokens.slice(allowedNow);
+            for (const overflow of overflowTokens) {
+                job.pendingTokens.push({ token: overflow, instituteId: nextInst.instituteId });
             }
-            // If there are more tokens for this institute than we could send, put remainder in pendingTokens
-            if (newTokens.length > sendCount) {
-                job.pendingTokens.push(...newTokens.slice(sendCount));
+            if (tokensToSend.length > 0) {
+                await sendGroupedEntries(tokensToSend.map((t) => ({ token: t, instituteId: nextInst.instituteId })), true);
             }
         }
-        // If we still have allowance, process retry tokens
-        if (tokensSentThisBatch < sendAllowance &&
-            job.pendingInstitutes.length === 0 &&
-            job.retryTokens.length > 0) {
+        // 3. Process retryTokens only after pendingInstitutes and pendingTokens are empty
+        if (job.pendingInstitutes.length === 0 &&
+            job.pendingTokens.length === 0 &&
+            job.retryTokens.length > 0 &&
+            tokensSentThisBatch < tokenBatchLimit &&
+            subrequestsRemaining > 0) {
             job.attempts = (job.attempts || 0) + 1;
-            const retryAllowance = sendAllowance - tokensSentThisBatch;
-            const tokensToSend = job.retryTokens.splice(0, retryAllowance);
-            if (tokensToSend.length > 0) {
-                // Retry tokens don't have a specific instituteId, use base payload
-                const sendResults = await sendTokenBatchWithDetails(env, tokensToSend, job.payload, deps);
-                for (const r of sendResults) {
-                    if (r.success) {
-                        job.delivered += 1;
-                    }
-                    else if (r.retryable &&
-                        !r.permanentFailure &&
-                        (job.attempts < (job.maxAttempts || MAX_QUEUE_RETRY_ROUNDS))) {
-                        job.retryTokens.push(r.token);
-                    }
-                    else {
-                        job.failed += 1;
-                    }
-                }
-                tokensSentThisBatch += tokensToSend.length;
-            }
+            const retryCount = Math.min(job.retryTokens.length, tokenBatchLimit - tokensSentThisBatch, Math.max(1, subrequestsRemaining));
+            const retryEntries = job.retryTokens.splice(0, retryCount).map(normalizeQueuedToken);
+            const canRetryAgain = job.attempts < (job.maxAttempts || MAX_QUEUE_RETRY_ROUNDS);
+            await sendGroupedEntries(retryEntries, canRetryAgain);
         }
         // If retry attempts are exhausted and no more retries remain, count remaining retryTokens as failed
         if (job.pendingInstitutes.length === 0 &&

@@ -149,8 +149,8 @@ test('Rate Limiter: KV distributed rate limiting persists across requests', asyn
   
   assert.equal(results[0].allowed, true);
   assert.equal(results[4].allowed, true);
-  assert.equal(results[0].headers['X-RateLimit-Limit'], '30');
-  assert.equal(results[4].headers['X-RateLimit-Remaining'], '25');
+  assert.equal(results[0].headers['X-RateLimit-Limit'], '1000');
+  assert.equal(results[4].headers['X-RateLimit-Remaining'], '995');
   
   // Verify KV was written to (by checking the mock store has data)
   const kvEntries = Array.from(kv.store.entries());
@@ -216,7 +216,7 @@ test('Rate Limiter: Concurrent users have isolated buckets in KV', async () => {
   const resultA = await limiter(new Request('https://api.test/admin/test'), () => 'uid:concurrent_a');
   const resultB = await limiter(new Request('https://api.test/admin/test'), () => 'uid:concurrent_b');
   
-  assert.equal(resultA.headers['X-RateLimit-Remaining'], '19'); // 30 - 11
-  assert.equal(resultB.headers['X-RateLimit-Remaining'], '24'); // 30 - 6
+  assert.equal(resultA.headers['X-RateLimit-Remaining'], '989'); // 1000 - 11
+  assert.equal(resultB.headers['X-RateLimit-Remaining'], '994'); // 1000 - 6
   assert.notEqual(resultA.headers['X-RateLimit-Remaining'], resultB.headers['X-RateLimit-Remaining']);
 });

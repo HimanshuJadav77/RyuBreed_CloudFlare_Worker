@@ -19,7 +19,7 @@ interface RateLimitInfo {
 const DEFAULT_LIMITS: Record<string, RateLimitConfig> = {
   public: { maxRequests: 100, windowMs: 60 * 1000, keyPrefix: 'rl:pub:' },      // 100/min for public endpoints
   subscription: { maxRequests: 60, windowMs: 60 * 1000, keyPrefix: 'rl:sub:' },  // 60/min for subscription
-  admin: { maxRequests: 30, windowMs: 60 * 1000, keyPrefix: 'rl:admin:' },       // 30/min for admin
+  admin: { maxRequests: 1000, windowMs: 60 * 1000, keyPrefix: 'rl:admin:' },     // 1000/min for admin (high volume for push queue)
   auth: { maxRequests: 10, windowMs: 60 * 1000, keyPrefix: 'rl:auth:' },         // 10/min for auth endpoints
   otp: { maxRequests: 5, windowMs: 15 * 60 * 1000, keyPrefix: 'rl:otp:' },       // 5 per 15 min for OTP endpoints
 };

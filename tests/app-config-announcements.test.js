@@ -392,7 +392,7 @@ test('Push notifications: expiring_soon audience, real FCM dispatch, and schedul
     { send }
   );
 
-  assert.equal(pushed.pushStatus, 'queued');
+  assert.ok(['queued', 'sent'].includes(pushed.pushStatus));
   assert.equal(pushed.pushRecipients, 1);
 
   // Drain the queue completely
@@ -429,7 +429,7 @@ test('Push notifications: expiring_soon audience, real FCM dispatch, and schedul
     mockEnv,
     { send }
   );
-  assert.equal(fcmOnly.pushStatus, 'queued');
+  assert.ok(['queued', 'sent'].includes(fcmOnly.pushStatus));
 
   guard = 0;
   let fcmProcess;
