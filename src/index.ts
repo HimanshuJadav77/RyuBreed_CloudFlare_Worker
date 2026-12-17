@@ -5,14 +5,18 @@ import {
 } from './subscription/app-config';
 import {
   deleteAnnouncement,
+  enqueueAnnouncementPush,
+  getAnnouncementQueueStatus,
   listAnnouncements,
   listActiveAnnouncementsForInstitute,
   previewAnnouncementAudience,
+  processAnnouncementPushBatch,
   processDueAnnouncements,
   saveAnnouncement,
   resolveMatchedInstitutesPaginated,
   resolveInstituteFcmTokens,
   AnnouncementTargetTypeValues,
+  PUSH_BATCH_SIZE,
 } from './subscription/announcements';
 import {
   CANONICAL_FEATURES,
@@ -112,7 +116,9 @@ import {
   handleAdminReconcilePayment,
   handleAdminGetAppConfig,
   handleAdminUpdateAppConfig,
+  handleAdminAnnouncementQueueStatus,
   handleAdminListAnnouncements,
+  handleAdminProcessAnnouncementQueue,
   handleAdminSaveAnnouncement,
   handleAdminPreviewAnnouncement,
   handleAdminDeleteAnnouncement,
@@ -416,9 +422,22 @@ export default {
       if (path === '/admin/announcements/preview' && method === 'POST') {
         return await handleAdminPreviewAnnouncement(request, env, firestore, allowOrigin);
       }
-      if (path.startsWith('/admin/announcements/') && method === 'DELETE') {
-        const annId = decodeURIComponent(path.substring('/admin/announcements/'.length));
-        if (annId && !annId.includes('/')) {
+      if (path.startsWith('/admin/announcements/')) {
+        const rest = path.substring('/admin/announcements/'.length);
+        if (rest.endsWith('/process-queue') && method === 'POST') {
+          const annId = decodeURIComponent(rest.slice(0, -'/process-queue'.length));
+          if (annId && !annId.includes('/')) {
+            return await handleAdminProcessAnnouncementQueue(request, annId, env, firestore, allowOrigin);
+          }
+        }
+        if (rest.endsWith('/queue-status') && method === 'GET') {
+          const annId = decodeURIComponent(rest.slice(0, -'/queue-status'.length));
+          if (annId && !annId.includes('/')) {
+            return await handleAdminAnnouncementQueueStatus(request, annId, env, firestore, allowOrigin);
+          }
+        }
+        const annId = decodeURIComponent(rest);
+        if (method === 'DELETE' && annId && !annId.includes('/')) {
           return await handleAdminDeleteAnnouncement(request, annId, env, firestore, allowOrigin);
         }
       }
@@ -548,12 +567,16 @@ export {
   handleAdminRevalidateLicense,
   resolveAppConfig,
   updateAppConfig,
+  enqueueAnnouncementPush,
+  getAnnouncementQueueStatus,
   listAnnouncements,
   listActiveAnnouncementsForInstitute,
   previewAnnouncementAudience,
+  processAnnouncementPushBatch,
   processDueAnnouncements,
   saveAnnouncement,
   deleteAnnouncement,
+  PUSH_BATCH_SIZE,
   normalizePlanDef,
   sanitizePlanPayload,
   createDynamicPlan,

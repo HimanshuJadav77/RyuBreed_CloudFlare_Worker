@@ -312,6 +312,35 @@ export class FirestoreClient {
     return results;
   }
 
+  async listDocuments(
+    collectionId: string,
+    pageSize = 300,
+    pageToken?: string
+  ): Promise<{ documents: Record<string, unknown>[]; nextPageToken?: string }> {
+    const queryParams = new URLSearchParams();
+    queryParams.set('pageSize', String(Math.max(1, Math.min(pageSize, 1000))));
+    if (pageToken) {
+      queryParams.set('pageToken', pageToken);
+    }
+    const url = `${this.baseUrl}/${collectionId}?${queryParams.toString()}`;
+    const res = await this.fetchAuth(url);
+    if (res.status === 404) {
+      return { documents: [] };
+    }
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new AppError(`Firestore listDocuments error (${res.status}): ${errText}`, res.status, 'FIRESTORE_ERROR');
+    }
+    const body = (await res.json()) as {
+      documents?: Array<{ name?: string; updateTime?: string; fields?: Record<string, FirestoreValue> }>;
+      nextPageToken?: string;
+    };
+    return {
+      documents: (body.documents || []).map(fromFirestoreDoc),
+      nextPageToken: body.nextPageToken,
+    };
+  }
+
   /**
    * Safe OR filter support: executes multiple queries and merges results (Firestore doesn't support OR natively across fields).
    * Use for simple cases where you need fieldA IN [...] OR fieldB IN [...].

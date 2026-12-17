@@ -189,18 +189,18 @@ test('Build Consistency: UTC date-boundary handling uses consistent methods', ()
   );
 });
 
-test('Build Consistency: MAX_PUSH_RECIPIENTS limit is enforced in dispatchAnnouncementPush', () => {
+test('Build Consistency: Queue-based FCM dispatch replaces hard recipient truncation', () => {
   const workerContent = fs.readFileSync(WORKER_JS, 'utf8');
-  
-  // Check the constant and its usage
+
   assert.ok(
-    workerContent.includes('MAX_PUSH_RECIPIENTS'),
-    'worker.js should reference MAX_PUSH_RECIPIENTS constant'
+    workerContent.includes('PUSH_BATCH_SIZE'),
+    'worker.js should define bounded PUSH_BATCH_SIZE for queue execution'
   );
-  
+
   assert.ok(
-    workerContent.includes('matched.slice(0, MAX_PUSH_RECIPIENTS)'),
-    'worker.js should slice recipients to MAX_PUSH_RECIPIENTS limit'
+    workerContent.includes('processAnnouncementPushBatch') &&
+      workerContent.includes('announcement_push_queue'),
+    'worker.js should enqueue and process FCM deliveries in queue batches'
   );
 });
 

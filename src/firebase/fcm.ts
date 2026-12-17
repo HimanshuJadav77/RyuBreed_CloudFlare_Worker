@@ -18,6 +18,9 @@ export interface FcmSendResult {
   token: string;
   success: boolean;
   error?: string;
+  statusCode?: number;
+  permanentFailure?: boolean;
+  retryable?: boolean;
 }
 
 function buildFcmMessage(payload: FcmNotificationPayload) {
@@ -55,14 +58,14 @@ export async function sendFcmNotificationDetailed(
   payload: FcmNotificationPayload
 ): Promise<FcmSendResult> {
   if (!payload.token || payload.token.trim().length === 0) {
-    return { token: payload.token || '', success: false, error: 'EMPTY_TOKEN' };
+    return { token: payload.token || '', success: false, error: 'EMPTY_TOKEN', permanentFailure: true };
   }
 
   if (
     String(env.ENVIRONMENT || '').toLowerCase() !== 'production' &&
     (env.DISABLE_EXTERNAL_FCM === '1' || Boolean(String(env.FIRESTORE_EMULATOR_HOST || '').trim()))
   ) {
-    return { token: payload.token, success: true };
+    return { token: payload.token, success: true, statusCode: 200 };
   }
 
   try {
@@ -81,16 +84,31 @@ export async function sendFcmNotificationDetailed(
     if (!res.ok) {
       const err = await res.text();
       console.warn(`FCM send warning (${res.status}):`, err);
-      return { token: payload.token, success: false, error: `FCM_${res.status}` };
+      const lower = err.toLowerCase();
+      const permanentFailure =
+        res.status === 404 ||
+        res.status === 410 ||
+        lower.includes('unregistered') ||
+        (res.status === 400 && lower.includes('registration token'));
+      const retryable = !permanentFailure && (res.status === 429 || res.status >= 500);
+      return {
+        token: payload.token,
+        success: false,
+        error: `FCM_${res.status}`,
+        statusCode: res.status,
+        permanentFailure,
+        retryable,
+      };
     }
 
-    return { token: payload.token, success: true };
+    return { token: payload.token, success: true, statusCode: res.status };
   } catch (err) {
     console.error('FCM send exception:', err);
     return {
       token: payload.token,
       success: false,
       error: err instanceof Error ? err.message : String(err),
+      retryable: true,
     };
   }
 }

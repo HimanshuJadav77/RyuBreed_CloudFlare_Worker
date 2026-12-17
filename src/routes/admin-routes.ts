@@ -28,8 +28,10 @@ import {
 import { resolveAppConfig, updateAppConfig } from '../subscription/app-config';
 import {
   deleteAnnouncement,
+  getAnnouncementQueueStatus,
   listAnnouncements,
   previewAnnouncementAudience,
+  processAnnouncementPushBatch,
   saveAnnouncement,
 } from '../subscription/announcements';
 import { nowIso } from '../utils/dates';
@@ -970,7 +972,32 @@ export async function handleAdminSaveAnnouncement(
   const admin = await authenticateAdmin(request, env, firestore);
   const body = await parseJsonBody(request);
   const announcement = await saveAnnouncement(firestore, body, admin.uid, env);
-  return jsonResponse({ success: true, announcement, message: 'Announcement saved.' }, 200, origin);
+  const queue = await getAnnouncementQueueStatus(firestore, announcement.id);
+  return jsonResponse({ success: true, announcement, queue, message: 'Announcement saved.' }, 200, origin);
+}
+
+export async function handleAdminProcessAnnouncementQueue(
+  request: Request,
+  announcementId: string,
+  env: Env,
+  firestore: FirestoreClient,
+  origin: string | null = null
+): Promise<Response> {
+  await authenticateAdmin(request, env, firestore);
+  const result = await processAnnouncementPushBatch(env, firestore, announcementId);
+  return jsonResponse({ success: true, ...result }, 200, origin);
+}
+
+export async function handleAdminAnnouncementQueueStatus(
+  request: Request,
+  announcementId: string,
+  env: Env,
+  firestore: FirestoreClient,
+  origin: string | null = null
+): Promise<Response> {
+  await authenticateAdmin(request, env, firestore);
+  const queue = await getAnnouncementQueueStatus(firestore, announcementId);
+  return jsonResponse({ success: true, queue }, 200, origin);
 }
 
 export async function handleAdminPreviewAnnouncement(

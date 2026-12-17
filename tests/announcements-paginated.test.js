@@ -146,18 +146,82 @@ test('Announcements: resolveMatchedInstitutesPaginated handles all target type w
   assert.ok(result.nextCursor);
 });
 
-test('Announcements: FCM >500 recipients limited by internal MAX_PUSH_RECIPIENTS constant', async () => {
+test('Announcements: Queue-based FCM delivers to >500 recipients across bounded batches without truncation', async () => {
   const fs = new PaginationMockFirestore();
-  
-  // Create 600 institutes with FCM tokens
+
+  // Create 55 institutes (exceeds one batch of 20) plus 600 institutes with subscriptions
+  for (let i = 1; i <= 55; i++) {
+    fs.docs.set(`institutes/inst_q_${i}`, {
+      instituteId: `inst_q_${i}`,
+      name: `Queue Institute ${i}`,
+      planTier: 'smart199',
+      subscriptionStatus: 'active',
+      activeSubscriptionId: `sub_q_${i}`,
+      ownerUid: `owner_q_${i}`,
+    });
+    fs.docs.set(`users/owner_q_${i}`, { fcmToken: `token_q_${i}` });
+    fs.docs.set(`subscriptions/sub_q_${i}`, {
+      instituteId: `inst_q_${i}`,
+      planId: 'smart199',
+      status: 'active',
+      endAt: new Date(Date.now() + 86400000 * 30).toISOString(),
+    });
+  }
+
+  const sentTokens = [];
+  const send = async (_env, payload) => {
+    sentTokens.push(payload.token);
+    return { token: payload.token, success: true };
+  };
+  const mockEnv = { FIREBASE_PROJECT_ID: 'test-project-id' };
+
+  const { saveAnnouncement, processAnnouncementPushBatch, getAnnouncementQueueStatus } = await import('../worker.js');
+
+  const announcement = await saveAnnouncement(
+    fs,
+    {
+      title: 'Queue Broadcast',
+      message: 'Testing queued batch delivery',
+      status: 'published',
+      targetType: 'all',
+      deliveryChannel: 'fcm',
+      severity: 'critical',
+    },
+    'admin_1',
+    mockEnv,
+    { send, batchSize: 15 }
+  );
+
+  assert.equal(announcement.priority, 'high');
+  assert.equal(announcement.pushStatus, 'queued');
+  assert.equal(announcement.pushRecipients, 55);
+  assert.ok(sentTokens.length > 0 && sentTokens.length <= 15);
+
+  let guard = 0;
+  let status = await getAnnouncementQueueStatus(fs, announcement.id);
+  while (status && !status.done && guard < 20) {
+    guard++;
+    const step = await processAnnouncementPushBatch(mockEnv, fs, announcement.id, { send, batchSize: 15 });
+    status = step.queue;
+  }
+
+  assert.equal(status.done, true);
+  assert.equal(status.status, 'sent');
+  assert.equal(status.delivered, 55);
+  assert.equal(new Set(sentTokens).size, 55);
+});
+
+test('Announcements: Pagination supports >500 institutes cleanly via saveAnnouncement', async () => {
+  const fs = new PaginationMockFirestore();
+
   for (let i = 1; i <= 600; i++) {
-    fs.docs.set(`institutes/inst_500_${i}`, { 
-      instituteId: `inst_500_${i}`, 
-      name: `Institute ${i}`, 
-      planTier: 'smart199', 
+    fs.docs.set(`institutes/inst_500_${i}`, {
+      instituteId: `inst_500_${i}`,
+      name: `Institute ${i}`,
+      planTier: 'smart199',
       subscriptionStatus: 'active',
       activeSubscriptionId: `sub_500_${i}`,
-      ownerUid: `owner_500_${i}`
+      ownerUid: `owner_500_${i}`,
     });
     fs.docs.set(`users/owner_500_${i}`, { fcmToken: `token_500_${i}` });
     fs.docs.set(`subscriptions/sub_500_${i}`, {
@@ -168,23 +232,23 @@ test('Announcements: FCM >500 recipients limited by internal MAX_PUSH_RECIPIENTS
     });
   }
 
-  const { saveAnnouncement } = await import('../worker.js');
-  
-  // Create announcement targeting all (but saveAnnouncement doesn't send FCM for 'all' without env)
-  // Just verify the function works with large audiences
+  const { saveAnnouncement, enqueueAnnouncementPush } = await import('../worker.js');
+
   const announcement = await saveAnnouncement(
     fs,
     {
       title: 'Large Broadcast',
-      message: 'Testing 500+ recipients',
+      message: 'Testing 600 recipients',
       status: 'published',
       targetType: 'all',
-      deliveryChannel: 'in_app', // Don't trigger FCM send
+      deliveryChannel: 'in_app',
     },
     'admin_1'
   );
-  
-  assert.ok(announcement.id);
+
+  const job = await enqueueAnnouncementPush(fs, announcement);
+  assert.equal(job.totalRecipients, 600);
+  assert.equal(job.pendingInstitutes.length, 600);
 });
 
 test('Announcements: Pagination cursor resumes correctly for large selected audience', async () => {

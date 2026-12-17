@@ -1,6 +1,11 @@
 import { Env } from '../config';
 import { FirestoreClient } from '../firebase/firestore';
-import { FcmNotificationPayload, sendFcmNotifications } from '../firebase/fcm';
+import {
+  FcmNotificationPayload,
+  FcmSendResult,
+  sendFcmNotificationDetailed,
+  sendFcmNotifications,
+} from '../firebase/fcm';
 import { AppError, NotFoundError } from '../utils/errors';
 import { nowIso } from '../utils/dates';
 
@@ -45,6 +50,7 @@ export type AnnouncementDeliveryChannel = 'in_app' | 'fcm' | 'both';
 export type AnnouncementPushStatus =
   | 'not_requested'
   | 'pending'
+  | 'queued'
   | 'sending'
   | 'sent'
   | 'partial'
@@ -94,7 +100,9 @@ const VALID_TARGET_TYPES = new Set([
 ]);
 const VALID_DELIVERY_CHANNELS = new Set(['in_app', 'fcm', 'both']);
 const DEFAULT_EXPIRING_WITHIN_DAYS = 7;
-const MAX_PUSH_RECIPIENTS = 500;
+export const PUSH_BATCH_SIZE = 20;
+const MAX_SUBREQUESTS_PER_BATCH = 32;
+const MAX_QUEUE_RETRY_ROUNDS = 3;
 
 function sanitizeText(raw: string): string {
   return raw.replace(/[<>]/g, '').trim();
@@ -242,7 +250,7 @@ function normalizeAnnouncement(r: Record<string, unknown>, nowMs = Date.now()): 
     updatedAt: String(r.updatedAt || ''),
     publishedAt: typeof r.publishedAt === 'string' ? r.publishedAt : null,
     pushStatus: (
-      ['not_requested', 'pending', 'sending', 'sent', 'partial', 'failed', 'skipped'].includes(
+      ['not_requested', 'pending', 'queued', 'sending', 'sent', 'partial', 'failed', 'skipped'].includes(
         String(r.pushStatus)
       )
         ? r.pushStatus
@@ -255,6 +263,38 @@ function normalizeAnnouncement(r: Record<string, unknown>, nowMs = Date.now()): 
     pushFailed: Number(r.pushFailed) || 0,
     lastPushError: typeof r.lastPushError === 'string' ? r.lastPushError : null,
   };
+}
+
+async function listAllCollectionDocs(
+  firestore: FirestoreClient,
+  collectionId: string,
+  maxPages = 25
+): Promise<Record<string, unknown>[]> {
+  const maybeList = (
+    firestore as unknown as {
+      listDocuments?: (
+        col: string,
+        pageSize?: number,
+        pageToken?: string
+      ) => Promise<{ documents: Record<string, unknown>[]; nextPageToken?: string }>;
+    }
+  ).listDocuments;
+
+  if (typeof maybeList === 'function') {
+    const out: Record<string, unknown>[] = [];
+    let pageToken: string | undefined;
+    for (let page = 0; page < maxPages; page++) {
+      const resp = await maybeList.call(firestore, collectionId, 300, pageToken);
+      if (Array.isArray(resp.documents) && resp.documents.length > 0) {
+        out.push(...resp.documents);
+      }
+      if (!resp.nextPageToken) break;
+      pageToken = resp.nextPageToken;
+    }
+    if (out.length > 0) return out;
+  }
+
+  return firestore.runQuery(collectionId, [], 5000).catch(() => []);
 }
 
 export async function listAnnouncements(
@@ -320,8 +360,8 @@ async function resolveMatchedInstitutes(
   const [institutes, subscriptions] = preloaded
     ? [preloaded.institutes, preloaded.subscriptions]
     : await Promise.all([
-        firestore.runQuery('institutes', [], 1000).catch(() => []),
-        firestore.runQuery('subscriptions', [], 1000).catch(() => []),
+        listAllCollectionDocs(firestore, 'institutes'),
+        listAllCollectionDocs(firestore, 'subscriptions'),
       ]);
 
   const subById = new Map<string, Record<string, unknown>>();
@@ -415,6 +455,8 @@ export async function previewAnnouncementAudience(
   deliveryChannel: AnnouncementDeliveryChannel;
   expiringWithinDays: number;
   estimatedCount: number;
+  instituteCount: number;
+  tokenCount: number;
   matchedInstituteIds: string[];
   matchedInstituteNames: string[];
   totalEvaluated: number;
@@ -425,13 +467,16 @@ export async function previewAnnouncementAudience(
   const targetInstituteIds = Array.isArray(input.targetInstituteIds)
     ? Array.from(new Set(input.targetInstituteIds.map((x) => String(x).trim()).filter(Boolean)))
     : [];
-  const targetPlanIds = Array.isArray(input.targetPlanIds)
-    ? Array.from(new Set(input.targetPlanIds.map((x) => String(x).trim()).filter(Boolean)))
-    : [];
+  const targetPlanIds =
+    Array.isArray(input.targetPlanIds) && input.targetPlanIds.length > 0
+      ? Array.from(new Set(input.targetPlanIds.map((x) => String(x).trim()).filter(Boolean)))
+      : typeof input.targetPlanId === 'string' && input.targetPlanId.trim()
+        ? [input.targetPlanId.trim()]
+        : [];
 
   const [institutes, subscriptions] = await Promise.all([
-    firestore.runQuery('institutes', [], 1000).catch(() => []),
-    firestore.runQuery('subscriptions', [], 1000).catch(() => []),
+    listAllCollectionDocs(firestore, 'institutes'),
+    listAllCollectionDocs(firestore, 'subscriptions'),
   ]);
 
   const matched = await resolveMatchedInstitutes(
@@ -443,11 +488,33 @@ export async function previewAnnouncementAudience(
     { institutes, subscriptions }
   );
 
+  // Estimate registered FCM device tokens cleanly without exceeding subrequest budgets.
+  const tokenSet = new Set<string>();
+  const missingRoot: MatchedInstitute[] = [];
+  for (const m of matched) {
+    if (Array.isArray(m.preloadedTokens) && m.preloadedTokens.length > 0) {
+      for (const t of m.preloadedTokens) tokenSet.add(t);
+    } else {
+      missingRoot.push(m);
+    }
+  }
+  const probeTargets = missingRoot.slice(0, 15);
+  if (probeTargets.length > 0) {
+    const probed = await Promise.all(
+      probeTargets.map((ctx) => resolveInstituteFcmTokens(firestore, ctx))
+    );
+    for (const grp of probed) {
+      for (const t of grp) tokenSet.add(t);
+    }
+  }
+
   return {
     targetType,
     deliveryChannel,
     expiringWithinDays,
     estimatedCount: matched.length,
+    instituteCount: matched.length,
+    tokenCount: tokenSet.size,
     matchedInstituteIds: matched.slice(0, 50).map((m) => m.instituteId),
     matchedInstituteNames: matched.slice(0, 50).map((m) => m.name),
     totalEvaluated: institutes.length,
@@ -648,7 +715,53 @@ export interface AnnouncementPushResult {
 }
 
 export interface AnnouncementPushDeps {
-  send?: (env: Env, payload: FcmNotificationPayload) => Promise<boolean>;
+  send?: (env: Env, payload: FcmNotificationPayload) => Promise<boolean | FcmSendResult>;
+  batchSize?: number;
+}
+
+export interface AnnouncementPushQueueItem {
+  instituteId: string;
+  ownerUid: string | null;
+  preloadedTokens: string[];
+}
+
+export interface AnnouncementPushQueueJob {
+  announcementId: string;
+  status: 'queued' | 'sending' | 'sent' | 'partial' | 'failed' | 'skipped';
+  payload: Omit<FcmNotificationPayload, 'token'>;
+  pendingInstitutes: AnnouncementPushQueueItem[];
+  pendingTokens: string[];
+  retryTokens: string[];
+  seenTokenHashes: string[];
+  totalRecipients: number;
+  resolvedInstitutes: number;
+  totalDevices: number;
+  delivered: number;
+  failed: number;
+  attempts: number;
+  maxAttempts: number;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+export interface AnnouncementQueueBatchResult {
+  announcement: SystemAnnouncement;
+  queue: {
+    announcementId: string;
+    status: AnnouncementPushQueueJob['status'];
+    done: boolean;
+    remainingInstitutes: number;
+    remainingTokens: number;
+    retryTokens: number;
+    totalRecipients: number;
+    resolvedInstitutes: number;
+    totalDevices: number;
+    delivered: number;
+    failed: number;
+    lastError: string | null;
+  };
 }
 
 export interface ProcessingLock {
@@ -659,6 +772,65 @@ export interface ProcessingLock {
 
 const PROCESSING_LOCK_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
+function tokenFingerprint(token: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < token.length; i++) {
+    const ch = token.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function buildAnnouncementPushPayload(announcement: SystemAnnouncement): Omit<FcmNotificationPayload, 'token'> {
+  return {
+    title: announcement.title,
+    body: announcement.message,
+    channelId: 'subscription_alerts',
+    priority: announcement.priority === 'high' ? 'high' : 'normal',
+    clickAction: 'FLUTTER_NOTIFICATION_CLICK',
+    data: {
+      id: announcement.id,
+      type: 'announcement',
+      announcementId: announcement.id,
+      announcementType: announcement.type,
+      priority: announcement.priority,
+      targetType: announcement.targetType,
+      deliveryChannel: announcement.deliveryChannel,
+      startsAt: announcement.startsAt || '',
+      endsAt: announcement.endsAt || '',
+    },
+  };
+}
+
+function toQueueSummary(job: AnnouncementPushQueueJob): AnnouncementQueueBatchResult['queue'] {
+  const done =
+    (job.status === 'sent' ||
+      job.status === 'partial' ||
+      job.status === 'failed' ||
+      job.status === 'skipped') &&
+    job.pendingInstitutes.length === 0 &&
+    job.pendingTokens.length === 0 &&
+    job.retryTokens.length === 0;
+  return {
+    announcementId: job.announcementId,
+    status: job.status,
+    done,
+    remainingInstitutes: job.pendingInstitutes.length,
+    remainingTokens: job.pendingTokens.length,
+    retryTokens: job.retryTokens.length,
+    totalRecipients: job.totalRecipients,
+    resolvedInstitutes: job.resolvedInstitutes,
+    totalDevices: job.totalDevices,
+    delivered: job.delivered,
+    failed: job.failed,
+    lastError: job.lastError,
+  };
+}
+
 async function acquireProcessingLock(
   firestore: FirestoreClient,
   announcementId: string
@@ -666,22 +838,20 @@ async function acquireProcessingLock(
   const lockKey = `announcement_push_lock/${announcementId}`;
   const now = Date.now();
   const lockDoc = await firestore.getDocument<ProcessingLock>(lockKey).catch(() => null);
-  
+
   if (lockDoc) {
     const expiresAt = Date.parse(lockDoc.expiresAt);
     if (Number.isFinite(expiresAt) && expiresAt > now) {
-      // Lock is still valid, another process is handling this
       return false;
     }
-    // Lock expired, we can take it
   }
-  
+
   const newLock: ProcessingLock = {
     lockKey,
     acquiredAt: new Date(now).toISOString(),
     expiresAt: new Date(now + PROCESSING_LOCK_TTL_MS).toISOString(),
   };
-  
+
   await firestore.setDocument(lockKey, newLock as unknown as Record<string, unknown>).catch(() => false);
   return true;
 }
@@ -691,31 +861,19 @@ async function releaseProcessingLock(
   announcementId: string
 ): Promise<void> {
   const lockKey = `announcement_push_lock/${announcementId}`;
-  await firestore.setDocument(lockKey, { lockKey, acquiredAt: '', expiresAt: '' } as unknown as Record<string, unknown>).catch(() => undefined);
+  await firestore
+    .setDocument(lockKey, { lockKey, acquiredAt: '', expiresAt: '' } as unknown as Record<string, unknown>)
+    .catch(() => undefined);
 }
 
-async function dispatchAnnouncementPush(
-  env: Env,
+/**
+ * Resolves all matched institutes (without truncation) and creates a persistent
+ * delivery queue job in Firestore so arbitrarily large audiences can be sent safely.
+ */
+export async function enqueueAnnouncementPush(
   firestore: FirestoreClient,
-  announcement: SystemAnnouncement,
-  deps: AnnouncementPushDeps = {}
-): Promise<SystemAnnouncement> {
-  // Idempotency: acquire processing lock to prevent duplicate concurrent processing
-  const lockAcquired = await acquireProcessingLock(firestore, announcement.id);
-  if (!lockAcquired) {
-    // Another process is already handling this announcement
-    return { ...announcement, pushStatus: 'pending' as AnnouncementPushStatus };
-  }
-
-  const startedAt = nowIso();
-  await firestore
-    .setDocument(`system_announcements/${announcement.id}`, {
-      pushStatus: 'sending',
-      lastPushAttemptAt: startedAt,
-      updatedAt: announcement.updatedAt || startedAt,
-    })
-    .catch(() => undefined);
-
+  announcement: SystemAnnouncement
+): Promise<AnnouncementPushQueueJob> {
   const matched = await resolveMatchedInstitutes(
     firestore,
     announcement.targetType,
@@ -724,175 +882,423 @@ async function dispatchAnnouncementPush(
     announcement.expiringWithinDays
   );
 
-  const recipientBatch = matched.slice(0, MAX_PUSH_RECIPIENTS);
-  let tokenOptions: {
-    skipPerInstituteFallback?: boolean;
-    preloadedDenormMap?: Map<string, string[]>;
-    preloadedUserMap?: Map<string, string[]>;
-  } = {};
+  const now = nowIso();
+  const pendingInstitutes: AnnouncementPushQueueItem[] = matched.map((m) => ({
+    instituteId: m.instituteId,
+    ownerUid: m.ownerUid,
+    preloadedTokens: Array.isArray(m.preloadedTokens) ? m.preloadedTokens : [],
+  }));
 
-  if (recipientBatch.length > 5) {
-    const [denormDocs, userDocs] = await Promise.all([
-      firestore.runQuery('fcm_tokens', [], 1000).catch(() => []),
-      firestore.runQuery('users', [], 1000).catch(() => []),
-    ]);
-    const preloadedDenormMap = new Map<string, string[]>();
-    for (const d of denormDocs) {
-      const id = String(d.instituteId || d._id || d.id || '').trim();
-      if (!id) continue;
-      const set = new Set<string>();
-      collectTokens(d, set);
-      if (set.size > 0) preloadedDenormMap.set(id, Array.from(set));
-    }
-    const preloadedUserMap = new Map<string, string[]>();
-    for (const u of userDocs) {
-      const id = String(u.uid || u._id || u.id || '').trim();
-      if (!id) continue;
-      const set = new Set<string>();
-      collectTokens(u, set);
-      if (set.size > 0) preloadedUserMap.set(id, Array.from(set));
-    }
-    tokenOptions = {
-      skipPerInstituteFallback: true,
-      preloadedDenormMap,
-      preloadedUserMap,
-    };
-  }
+  const initialStatus: AnnouncementPushQueueJob['status'] =
+    matched.length === 0 ? 'skipped' : 'queued';
 
-  const tokenGroups = await Promise.all(
-    recipientBatch.map(async (ctx) => resolveInstituteFcmTokens(firestore, ctx, tokenOptions))
-  );
+  const job: AnnouncementPushQueueJob = {
+    announcementId: announcement.id,
+    status: initialStatus,
+    payload: buildAnnouncementPushPayload(announcement),
+    pendingInstitutes,
+    pendingTokens: [],
+    retryTokens: [],
+    seenTokenHashes: [],
+    totalRecipients: matched.length,
+    resolvedInstitutes: 0,
+    totalDevices: 0,
+    delivered: 0,
+    failed: 0,
+    attempts: 0,
+    maxAttempts: MAX_QUEUE_RETRY_ROUNDS,
+    lastError: matched.length === 0 ? 'No institutes matched this audience.' : null,
+    createdAt: now,
+    updatedAt: now,
+    completedAt: matched.length === 0 ? now : null,
+  };
 
-  // When bulk preloading skipped per-institute fallback, check settings/fcm for any
-  // matched institute that had no token on the institute/user/fcm_tokens docs.
-  if (tokenOptions.skipPerInstituteFallback) {
-    const missingIndices: number[] = [];
-    for (let i = 0; i < recipientBatch.length; i++) {
-      if (tokenGroups[i].length === 0) missingIndices.push(i);
-    }
-    const cappedMissing = missingIndices.slice(0, 25);
-    if (cappedMissing.length > 0) {
-      await Promise.all(
-        cappedMissing.map(async (idx) => {
-          const ctx = recipientBatch[idx];
-          const [settingsFcm, settingsNotif] = await Promise.all([
-            firestore
-              .getDocument<Record<string, unknown>>(`institutes/${ctx.instituteId}/settings/fcm`)
-              .catch(() => null),
-            firestore
-              .getDocument<Record<string, unknown>>(`institutes/${ctx.instituteId}/settings/notifications`)
-              .catch(() => null),
-          ]);
-          const fallbackSet = new Set<string>();
-          collectTokens(settingsFcm, fallbackSet);
-          collectTokens(settingsNotif, fallbackSet);
-          if (fallbackSet.size > 0) {
-            tokenGroups[idx] = Array.from(fallbackSet);
-          }
-        })
-      );
-    }
-  }
+  await firestore
+    .setDocument(`announcement_push_queue/${announcement.id}`, job as unknown as Record<string, unknown>, false)
+    .catch(() => undefined);
 
-  const tokens = Array.from(new Set(tokenGroups.flat()));
-
-  let result: AnnouncementPushResult;
   if (matched.length === 0) {
-    result = {
-      pushStatus: 'skipped',
-      pushSentAt: null,
-      pushRecipients: 0,
-      pushDeviceCount: 0,
-      pushDelivered: 0,
-      pushFailed: 0,
-      lastPushError: 'No institutes matched this audience.',
-    };
-  } else if (tokens.length === 0) {
-    result = {
-      pushStatus: 'skipped',
-      pushSentAt: null,
-      pushRecipients: matched.length,
-      pushDeviceCount: 0,
-      pushDelivered: 0,
-      pushFailed: 0,
-      lastPushError: 'No FCM device tokens registered for the matched institutes.',
-    };
+    await firestore
+      .setDocument(`system_announcements/${announcement.id}`, {
+        pushStatus: 'skipped',
+        pushSentAt: null,
+        pushRecipients: 0,
+        pushDeviceCount: 0,
+        pushDelivered: 0,
+        pushFailed: 0,
+        lastPushError: job.lastError,
+        updatedAt: announcement.updatedAt || now,
+      })
+      .catch(() => undefined);
   } else {
-    const payload = {
-      title: announcement.title,
-      body: announcement.message,
-      channelId: 'subscription_alerts',
-      priority: announcement.priority === 'high' ? ('high' as const) : ('normal' as const),
-      clickAction: 'FLUTTER_NOTIFICATION_CLICK',
-      data: {
-        type: 'announcement',
-        announcementId: announcement.id,
-        announcementType: announcement.type,
-        priority: announcement.priority,
-        targetType: announcement.targetType,
-        deliveryChannel: announcement.deliveryChannel,
-        startsAt: announcement.startsAt || '',
-        endsAt: announcement.endsAt || '',
+    await firestore
+      .setDocument(`system_announcements/${announcement.id}`, {
+        pushStatus: 'queued',
+        pushRecipients: matched.length,
+        lastPushAttemptAt: now,
+        updatedAt: announcement.updatedAt || now,
+      })
+      .catch(() => undefined);
+  }
+
+  return job;
+}
+
+export async function getAnnouncementQueueStatus(
+  firestore: FirestoreClient,
+  announcementId: string
+): Promise<AnnouncementQueueBatchResult['queue'] | null> {
+  const job = await firestore
+    .getDocument<AnnouncementPushQueueJob>(`announcement_push_queue/${announcementId}`)
+    .catch(() => null);
+  if (!job || !job.announcementId) return null;
+  return toQueueSummary({
+    ...job,
+    pendingInstitutes: Array.isArray(job.pendingInstitutes) ? job.pendingInstitutes : [],
+    pendingTokens: Array.isArray(job.pendingTokens) ? job.pendingTokens : [],
+    retryTokens: Array.isArray(job.retryTokens) ? job.retryTokens : [],
+    seenTokenHashes: Array.isArray(job.seenTokenHashes) ? job.seenTokenHashes : [],
+  });
+}
+
+async function resolveItemTokensForQueue(
+  firestore: FirestoreClient,
+  item: AnnouncementPushQueueItem
+): Promise<{ tokens: string[]; readsUsed: number }> {
+  const tokens = new Set<string>();
+  let readsUsed = 0;
+  for (const t of item.preloadedTokens || []) {
+    if (typeof t === 'string' && t.trim()) tokens.add(t.trim());
+  }
+
+  // Always check settings/fcm so multi-device tokens (fcmTokens) stored only in settings/fcm are included.
+  readsUsed++;
+  const settingsFcm = await firestore
+    .getDocument<Record<string, unknown>>(`institutes/${item.instituteId}/settings/fcm`)
+    .catch(() => null);
+  collectTokens(settingsFcm, tokens);
+
+  if (tokens.size === 0) {
+    readsUsed++;
+    const [settingsNotif, denormDoc] = await Promise.all([
+      firestore
+        .getDocument<Record<string, unknown>>(`institutes/${item.instituteId}/settings/notifications`)
+        .catch(() => null),
+      firestore
+        .getDocument<{ tokens?: string[] }>(`institutes/${item.instituteId}/fcm_tokens`)
+        .catch(() => null),
+    ]);
+    readsUsed++;
+    collectTokens(settingsNotif, tokens);
+    if (Array.isArray(denormDoc?.tokens)) {
+      for (const t of denormDoc.tokens) {
+        if (typeof t === 'string' && t.trim()) tokens.add(t.trim());
+      }
+    }
+    if (item.ownerUid) {
+      readsUsed++;
+      const userDoc = await firestore
+        .getDocument<Record<string, unknown>>(`users/${item.ownerUid}`)
+        .catch(() => null);
+      collectTokens(userDoc, tokens);
+    }
+  } else if (item.ownerUid) {
+    readsUsed++;
+    const userDoc = await firestore
+      .getDocument<Record<string, unknown>>(`users/${item.ownerUid}`)
+      .catch(() => null);
+    collectTokens(userDoc, tokens);
+  }
+
+  return { tokens: Array.from(tokens), readsUsed };
+}
+
+async function sendTokenBatchWithDetails(
+  env: Env,
+  tokens: string[],
+  payload: Omit<FcmNotificationPayload, 'token'>,
+  deps: AnnouncementPushDeps = {}
+): Promise<FcmSendResult[]> {
+  if (tokens.length === 0) return [];
+  if (deps.send) {
+    const settled = await Promise.allSettled(
+      tokens.map(async (token): Promise<FcmSendResult> => {
+        const res = await deps.send!(env, { ...payload, token });
+        if (typeof res === 'boolean') {
+          return { token, success: res, retryable: !res };
+        }
+        return res;
+      })
+    );
+    return settled.map((s, idx) =>
+      s.status === 'fulfilled'
+        ? s.value
+        : {
+            token: tokens[idx],
+            success: false,
+            error: s.reason instanceof Error ? s.reason.message : String(s.reason),
+            retryable: true,
+          }
+    );
+  }
+  const batch = await sendFcmNotifications(env, tokens, payload);
+  return batch.results;
+}
+
+/**
+ * Processes one bounded queue batch for an announcement so each Cloudflare Worker
+ * invocation stays safely within subrequest & CPU limits regardless of total audience size.
+ */
+export async function processAnnouncementPushBatch(
+  env: Env,
+  firestore: FirestoreClient,
+  announcementId: string,
+  deps: AnnouncementPushDeps = {}
+): Promise<AnnouncementQueueBatchResult> {
+  const lockAcquired = await acquireProcessingLock(firestore, announcementId);
+  const rawAnn = await firestore
+    .getDocument<Record<string, unknown>>(`system_announcements/${announcementId}`)
+    .catch(() => null);
+  if (!rawAnn) {
+    if (lockAcquired) await releaseProcessingLock(firestore, announcementId);
+    throw new NotFoundError(`Announcement ${announcementId} not found`);
+  }
+  const announcement = normalizeAnnouncement({ ...rawAnn, id: rawAnn.id || announcementId });
+
+  if (!lockAcquired) {
+    const existingQueue = await getAnnouncementQueueStatus(firestore, announcementId);
+    return {
+      announcement: {
+        ...announcement,
+        pushStatus: announcement.pushStatus === 'queued' ? 'queued' : 'sending',
+      },
+      queue: existingQueue || {
+        announcementId,
+        status: 'sending',
+        done: false,
+        remainingInstitutes: 0,
+        remainingTokens: 0,
+        retryTokens: 0,
+        totalRecipients: announcement.pushRecipients,
+        resolvedInstitutes: 0,
+        totalDevices: announcement.pushDeviceCount,
+        delivered: announcement.pushDelivered,
+        failed: announcement.pushFailed,
+        lastError: announcement.lastPushError,
       },
     };
-
-    // Always use concurrent sendFcmNotifications (bounded concurrency) for production
-    // deps.send is only for testing and should also be concurrent in practice
-    let sent = 0;
-    let failed = 0;
-    if (deps.send) {
-      // For testing: use provided send function but run concurrently
-      const results = await Promise.allSettled(
-        tokens.map((token) => deps.send!(env, { ...payload, token }))
-      );
-      sent = results.filter((r) => r.status === 'fulfilled' && r.value === true).length;
-      failed = tokens.length - sent;
-    } else {
-      const batch = await sendFcmNotifications(env, tokens, payload);
-      sent = batch.sent;
-      failed = batch.failed;
-    }
-
-    result = {
-      pushStatus: sent > 0 ? (failed > 0 ? 'partial' : 'sent') : 'failed',
-      pushSentAt: sent > 0 ? nowIso() : null,
-      pushRecipients: matched.length,
-      pushDeviceCount: tokens.length,
-      pushDelivered: sent,
-      pushFailed: failed,
-      lastPushError:
-        failed > 0
-          ? `${failed} of ${tokens.length} device push deliveries failed.`
-          : null,
-    };
   }
 
-  await firestore
-    .setDocument(`system_announcements/${announcement.id}`, {
-      ...result,
-      updatedAt: announcement.updatedAt || startedAt,
-    })
-    .catch(() => undefined);
+  try {
+    let job = await firestore
+      .getDocument<AnnouncementPushQueueJob>(`announcement_push_queue/${announcementId}`)
+      .catch(() => null);
 
-  await firestore
-    .setDocument(`subscription_audit_logs/log_${Date.now()}_annpush`, {
-      action:
-        result.pushStatus === 'sent' || result.pushStatus === 'partial'
-          ? 'ANNOUNCEMENT_PUSH_SENT'
-          : 'ANNOUNCEMENT_PUSH_FAILED',
-      targetId: announcement.id,
-      performedBy: announcement.createdBy || 'system',
-      oldValue: announcement.pushStatus,
-      newValue: result.pushStatus,
-      reason: `${announcement.title} (${result.pushDelivered}/${result.pushDeviceCount} devices)`,
-      timestamp: nowIso(),
-    })
-    .catch(() => undefined);
+    if (!job || !job.announcementId) {
+      job = await enqueueAnnouncementPush(firestore, announcement);
+    }
 
-  // Release processing lock
-  await releaseProcessingLock(firestore, announcement.id);
+    job = {
+      ...job,
+      payload: job.payload || buildAnnouncementPushPayload(announcement),
+      pendingInstitutes: Array.isArray(job.pendingInstitutes) ? [...job.pendingInstitutes] : [],
+      pendingTokens: Array.isArray(job.pendingTokens) ? [...job.pendingTokens] : [],
+      retryTokens: Array.isArray(job.retryTokens) ? [...job.retryTokens] : [],
+      seenTokenHashes: Array.isArray(job.seenTokenHashes) ? [...job.seenTokenHashes] : [],
+    };
 
-  return { ...announcement, ...result };
+    const alreadyTerminal =
+      (job.status === 'sent' ||
+        job.status === 'partial' ||
+        job.status === 'failed' ||
+        job.status === 'skipped') &&
+      job.pendingInstitutes.length === 0 &&
+      job.pendingTokens.length === 0 &&
+      job.retryTokens.length === 0;
+
+    if (alreadyTerminal) {
+      return { announcement, queue: toQueueSummary(job) };
+    }
+
+    const tokenBatchLimit = Math.max(1, Math.min(deps.batchSize ?? PUSH_BATCH_SIZE, PUSH_BATCH_SIZE));
+    let subrequestsRemaining = deps.send ? tokenBatchLimit * 4 : MAX_SUBREQUESTS_PER_BATCH;
+
+    const seenSet = new Set<string>(job.seenTokenHashes);
+
+    // 1. Resolve tokens from pending institutes up to safe subrequest budget
+    while (
+      job.pendingTokens.length < tokenBatchLimit &&
+      job.pendingInstitutes.length > 0 &&
+      subrequestsRemaining > 6
+    ) {
+      const nextInst = job.pendingInstitutes.shift()!;
+      const { tokens: resolved, readsUsed } = await resolveItemTokensForQueue(firestore, nextInst);
+      subrequestsRemaining -= Math.max(1, readsUsed);
+      job.resolvedInstitutes = (job.resolvedInstitutes || 0) + 1;
+
+      for (const token of resolved) {
+        const clean = token.trim();
+        if (!clean) continue;
+        const fp = tokenFingerprint(clean);
+        if (seenSet.has(fp)) continue;
+        seenSet.add(fp);
+        job.seenTokenHashes.push(fp);
+        job.pendingTokens.push(clean);
+        job.totalDevices = (job.totalDevices || 0) + 1;
+      }
+    }
+
+    // 2. Dispatch one bounded batch of FCM messages (pending tokens first, then retry tokens)
+    const sendAllowance = Math.max(1, Math.min(tokenBatchLimit, Math.max(1, subrequestsRemaining - 3)));
+    let tokensToSend: string[] = [];
+    let isRetryRound = false;
+
+    if (job.pendingTokens.length > 0) {
+      tokensToSend = job.pendingTokens.splice(0, sendAllowance);
+    } else if (job.pendingInstitutes.length === 0 && job.retryTokens.length > 0) {
+      isRetryRound = true;
+      job.attempts = (job.attempts || 0) + 1;
+      tokensToSend = job.retryTokens.splice(0, sendAllowance);
+    }
+
+    if (tokensToSend.length > 0) {
+      const sendResults = await sendTokenBatchWithDetails(env, tokensToSend, job.payload, deps);
+      for (const r of sendResults) {
+        if (r.success) {
+          job.delivered += 1;
+        } else if (
+          r.retryable &&
+          !r.permanentFailure &&
+          (!isRetryRound || job.attempts < (job.maxAttempts || MAX_QUEUE_RETRY_ROUNDS))
+        ) {
+          job.retryTokens.push(r.token);
+        } else {
+          job.failed += 1;
+        }
+      }
+    }
+
+    // If retry attempts are exhausted and no more retries remain, count remaining retryTokens as failed
+    if (
+      job.pendingInstitutes.length === 0 &&
+      job.pendingTokens.length === 0 &&
+      job.retryTokens.length > 0 &&
+      job.attempts >= (job.maxAttempts || MAX_QUEUE_RETRY_ROUNDS)
+    ) {
+      job.failed += job.retryTokens.length;
+      job.retryTokens = [];
+    }
+
+    const moreWorkRemains =
+      job.pendingInstitutes.length > 0 ||
+      job.pendingTokens.length > 0 ||
+      job.retryTokens.length > 0;
+
+    const now = nowIso();
+    let pushResult: AnnouncementPushResult;
+
+    if (moreWorkRemains) {
+      job.status = 'queued';
+      job.updatedAt = now;
+      pushResult = {
+        pushStatus: 'queued',
+        pushSentAt: job.delivered > 0 ? now : announcement.pushSentAt,
+        pushRecipients: job.totalRecipients,
+        pushDeviceCount: job.totalDevices,
+        pushDelivered: job.delivered,
+        pushFailed: job.failed,
+        lastPushError: null,
+      };
+    } else {
+      let finalStatus: AnnouncementPushStatus;
+      let finalError: string | null = null;
+
+      if (job.totalRecipients === 0) {
+        finalStatus = 'skipped';
+        finalError = 'No institutes matched this audience.';
+      } else if (job.totalDevices === 0) {
+        finalStatus = 'skipped';
+        finalError = 'No FCM device tokens registered for the matched institutes.';
+      } else if (job.delivered > 0) {
+        finalStatus = job.failed > 0 ? 'partial' : 'sent';
+        if (job.failed > 0) {
+          finalError = `${job.failed} of ${job.totalDevices} device push deliveries failed.`;
+        }
+      } else {
+        finalStatus = 'failed';
+        finalError = `${job.failed} of ${job.totalDevices} device push deliveries failed.`;
+      }
+
+      job.status = finalStatus;
+      job.lastError = finalError;
+      job.updatedAt = now;
+      job.completedAt = now;
+
+      pushResult = {
+        pushStatus: finalStatus,
+        pushSentAt: job.delivered > 0 ? now : null,
+        pushRecipients: job.totalRecipients,
+        pushDeviceCount: job.totalDevices,
+        pushDelivered: job.delivered,
+        pushFailed: job.failed,
+        lastPushError: finalError,
+      };
+
+      await firestore
+        .setDocument(`subscription_audit_logs/log_${Date.now()}_annpush`, {
+          action:
+            finalStatus === 'sent' || finalStatus === 'partial'
+              ? 'ANNOUNCEMENT_PUSH_SENT'
+              : 'ANNOUNCEMENT_PUSH_FAILED',
+          targetId: announcement.id,
+          performedBy: announcement.createdBy || 'system',
+          oldValue: announcement.pushStatus,
+          newValue: finalStatus,
+          reason: `${announcement.title} (${job.delivered}/${job.totalDevices} devices)`,
+          timestamp: now,
+        })
+        .catch(() => undefined);
+    }
+
+    await Promise.all([
+      firestore
+        .setDocument(
+          `announcement_push_queue/${announcement.id}`,
+          job as unknown as Record<string, unknown>,
+          false
+        )
+        .catch(() => undefined),
+      firestore
+        .setDocument(`system_announcements/${announcement.id}`, {
+          ...pushResult,
+          updatedAt: announcement.updatedAt || now,
+        })
+        .catch(() => undefined),
+    ]);
+
+    return {
+      announcement: { ...announcement, ...pushResult },
+      queue: toQueueSummary(job),
+    };
+  } finally {
+    await releaseProcessingLock(firestore, announcementId);
+  }
+}
+
+async function dispatchAnnouncementPush(
+  env: Env,
+  firestore: FirestoreClient,
+  announcement: SystemAnnouncement,
+  deps: AnnouncementPushDeps = {}
+): Promise<SystemAnnouncement> {
+  await enqueueAnnouncementPush(firestore, announcement);
+  const { announcement: updated } = await processAnnouncementPushBatch(
+    env,
+    firestore,
+    announcement.id,
+    deps
+  );
+  return updated;
 }
 
 function isDue(startsAt: string | null, nowMs = Date.now()): boolean {
@@ -921,7 +1327,13 @@ export async function saveAnnouncement(
   if (!VALID_TYPES.has(type)) {
     throw new AppError('Invalid announcement type', 400, 'INVALID_INPUT');
   }
-  const priority = (typeof input.priority === 'string' ? input.priority.trim() : 'normal') as AnnouncementPriority;
+  const rawPriority =
+    typeof input.priority === 'string' && VALID_PRIORITIES.has(input.priority.trim())
+      ? input.priority.trim()
+      : input.severity === 'critical'
+        ? 'high'
+        : 'normal';
+  const priority = rawPriority as AnnouncementPriority;
   if (!VALID_PRIORITIES.has(priority)) {
     throw new AppError('Invalid announcement priority', 400, 'INVALID_INPUT');
   }
@@ -939,9 +1351,12 @@ export async function saveAnnouncement(
   const targetInstituteIds = Array.isArray(input.targetInstituteIds)
     ? Array.from(new Set(input.targetInstituteIds.map((x) => String(x).trim()).filter(Boolean)))
     : [];
-  const targetPlanIds = Array.isArray(input.targetPlanIds)
-    ? Array.from(new Set(input.targetPlanIds.map((x) => String(x).trim()).filter(Boolean)))
-    : [];
+  const targetPlanIds =
+    Array.isArray(input.targetPlanIds) && input.targetPlanIds.length > 0
+      ? Array.from(new Set(input.targetPlanIds.map((x) => String(x).trim()).filter(Boolean)))
+      : typeof input.targetPlanId === 'string' && input.targetPlanId.trim()
+        ? [input.targetPlanId.trim()]
+        : [];
 
   if (targetType === 'selected' && targetInstituteIds.length === 0) {
     throw new AppError('Select at least one target institute when targetType is selected', 400, 'INVALID_TARGET');
@@ -1163,13 +1578,20 @@ export async function processDueAnnouncements(
     const shouldPush =
       current.isActive &&
       includesPush(current.deliveryChannel) &&
-      (current.pushStatus === 'pending' || current.pushStatus === 'sending');
+      (current.pushStatus === 'pending' ||
+        current.pushStatus === 'queued' ||
+        current.pushStatus === 'sending');
     if (shouldPush) {
       try {
-        const result = await dispatchAnnouncementPush(env, firestore, current, deps);
-        // Count as pushed if sent or partial (some delivered)
+        let result: SystemAnnouncement;
+        if (current.pushStatus === 'queued' || current.pushStatus === 'sending') {
+          const batchRes = await processAnnouncementPushBatch(env, firestore, current.id, deps);
+          result = batchRes.announcement;
+        } else {
+          result = await dispatchAnnouncementPush(env, firestore, current, deps);
+        }
         if (result.pushStatus === 'sent' || result.pushStatus === 'partial') pushed++;
-        else failed++;
+        else if (result.pushStatus === 'failed') failed++;
       } catch (err) {
         console.error('Announcement push processing failed:', err);
         failed++;
